@@ -1,11 +1,13 @@
 #pragma once
 
 #include <string>
+#include <vector>
 #include <functional>
 #include <thread>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include "app_audio.h"
 #include "obs_core.h"
 
 // Forward declaration
@@ -87,6 +89,7 @@ private:
     bool capture_paused_ = false;
     std::string last_saved_file_;
     std::string current_game_;  // Game name for next save operation (protected by mutex)
+    std::vector<ClipAudioTrackSnapshot> pending_audio_tracks_; // Snapshot taken on save_clip()
     mutable std::mutex current_game_mutex_;
     SaveCallback save_callback_;
     SaveAcceptedCallback save_accepted_callback_;

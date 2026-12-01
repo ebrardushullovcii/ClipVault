@@ -23,14 +23,21 @@ import {
   Star,
   Trash2,
   Gamepad2,
+  Mic,
+  Headphones,
+  Music,
+  Globe,
+  ShieldCheck,
 } from 'lucide-react'
 import { GameTagEditor } from '../GameTagEditor'
 import { releaseVideo, silenceVideo } from '../../utils/media'
 import type { VideoMetadata } from '../../hooks/useVideoMetadata'
 import { useStreamingAudio } from '../../hooks/useStreamingAudio'
+import type { StreamingAudioTrack } from '../../hooks/useStreamingAudio'
 import type {
   ClipInfo,
   ClipMetadata,
+  ClipAudioTrackMetadata,
   AudioTrackUrls,
   AudioTrackSetting,
   ExportDefaults,
@@ -85,6 +92,106 @@ const resolveAudioVolume = (track?: AudioTrackSetting): number => {
   return track?.volume ?? 0.7
 }
 
+const formatAppSubtitle = (apps?: string[]): string => {
+  if (!apps || apps.length === 0) return ''
+  return apps
+    .map(app => app.replace(/\.exe$/i, ''))
+    .slice(0, 3)
+    .join(', ')
+}
+
+const buildInitialTracks = (
+  clipMetadata: ClipMetadata | null | undefined,
+  streamCount: number
+): { tracks: ClipAudioTrackMetadata[]; mode: 'classic' | 'per-app' | 'system-backup' } => {
+  const savedTracks = clipMetadata?.audio?.tracks
+  if (Array.isArray(savedTracks) && savedTracks.length > 2) {
+    const normalized: ClipAudioTrackMetadata[] = savedTracks.map(t => ({
+      index: t.index,
+      id: t.id,
+      label: t.label,
+      role: t.role,
+      apps: t.apps,
+      hasAudio: t.hasAudio ?? true,
+      enabled: t.enabled ?? true,
+      muted: t.muted ?? false,
+      volume: typeof t.volume === 'number' && Number.isFinite(t.volume) ? t.volume : 1,
+    }))
+    const hasPerAppAudio = normalized.some(
+      t => (t.role === 'game' || t.role === 'custom') && t.hasAudio !== false
+    )
+    const mode: 'per-app' | 'system-backup' =
+      clipMetadata?.audio?.mode === 'system-backup' || !hasPerAppAudio ? 'system-backup' : 'per-app'
+    return { tracks: normalized, mode }
+  }
+
+  if (streamCount > 2) {
+    const fallbackTracks: ClipAudioTrackMetadata[] = [
+      {
+        index: 1,
+        id: 'system',
+        label: 'System Audio',
+        role: 'system-backup',
+        hasAudio: true,
+        enabled: false,
+        muted: true,
+        volume: 1,
+      },
+      {
+        index: 2,
+        id: 'microphone',
+        label: 'Microphone',
+        role: 'microphone',
+        hasAudio: true,
+        enabled: true,
+        muted: false,
+        volume: 1,
+      },
+    ]
+    for (let i = 3; i <= Math.min(streamCount, 6); i += 1) {
+      fallbackTracks.push({
+        index: i,
+        id: i === 3 ? 'game' : `track_${i}`,
+        label: i === 3 ? clipMetadata?.game || 'Game' : `Track ${i}`,
+        role: i === 3 ? 'game' : 'custom',
+        hasAudio: true,
+        enabled: true,
+        muted: false,
+        volume: 1,
+      })
+    }
+    return { tracks: fallbackTracks, mode: 'per-app' }
+  }
+
+  const t1 = clipMetadata?.audio?.track1
+  const t2 = clipMetadata?.audio?.track2
+  return {
+    mode: 'classic',
+    tracks: [
+      {
+        index: 1,
+        id: 'system',
+        label: 'Desktop Audio',
+        role: 'system',
+        hasAudio: true,
+        enabled: resolveAudioEnabled(t1),
+        muted: resolveAudioMuted(t1),
+        volume: resolveAudioVolume(t1),
+      },
+      {
+        index: 2,
+        id: 'microphone',
+        label: 'Microphone',
+        role: 'microphone',
+        hasAudio: true,
+        enabled: resolveAudioEnabled(t2),
+        muted: resolveAudioMuted(t2),
+        volume: resolveAudioVolume(t2),
+      },
+    ],
+  }
+}
+
 export const Editor: FC<EditorProps> = ({
   clip,
   metadata,
@@ -103,25 +210,24 @@ export const Editor: FC<EditorProps> = ({
 
   const startAudioPlaybackRef = useRef<((fromTime: number) => void) | null>(null)
 
-  // Audio track sources and volume
-  const [audioTrack1Src, setAudioTrack1Src] = useState<string | null>(null)
-  const [audioTrack2Src, setAudioTrack2Src] = useState<string | null>(null)
-  const initialTrack1 = clip.metadata?.audio?.track1
-  const initialTrack2 = clip.metadata?.audio?.track2
-  const [audioTrack1Volume, setAudioTrack1Volume] = useState(resolveAudioVolume(initialTrack1))
-  const [audioTrack2Volume, setAudioTrack2Volume] = useState(resolveAudioVolume(initialTrack2))
-  const [audioTrack1Muted, setAudioTrack1Muted] = useState(resolveAudioMuted(initialTrack1))
-  const [audioTrack2Muted, setAudioTrack2Muted] = useState(resolveAudioMuted(initialTrack2))
+  // Audio track sources and multi-track state (supports 2-track classic and 3..6-track per-app clips)
+  const initialAudio = useMemo(
+    () => buildInitialTracks(clip.metadata, metadata.audioTracks),
+    [clip.id]
+  )
+  const [audioTrackUrls, setAudioTrackUrls] = useState<Record<number, string>>({})
+  const [editorTracks, setEditorTracks] = useState<ClipAudioTrackMetadata[]>(initialAudio.tracks)
+  const [audioMode, setAudioMode] = useState<'classic' | 'per-app' | 'system-backup'>(
+    initialAudio.mode
+  )
   const [isLoadingAudio, setIsLoadingAudio] = useState(false)
+  const [isLoadingBackupTrack, setIsLoadingBackupTrack] = useState(false)
 
   // Trim markers (in seconds)
   const [trimStart, setTrimStart] = useState(clip.metadata?.trim?.start ?? 0)
   const [trimEnd, setTrimEnd] = useState(clip.metadata?.trim?.end ?? resolvedMetadata.duration ?? 0)
   const [isDragging, setIsDragging] = useState<'start' | 'end' | 'playhead' | null>(null)
 
-  // Audio tracks (for export selection)
-  const [audioTrack1, setAudioTrack1] = useState(resolveAudioEnabled(initialTrack1))
-  const [audioTrack2, setAudioTrack2] = useState(resolveAudioEnabled(initialTrack2))
   const [isFavorite, setIsFavorite] = useState(clip.metadata?.favorite || false)
   const [tags, setTags] = useState<string[]>(clip.metadata?.tags || [])
   const [newTag, setNewTag] = useState('')
@@ -275,11 +381,13 @@ export const Editor: FC<EditorProps> = ({
           return
         }
 
-        const fallbackTrack1 = clip.metadata?.audio?.track1
-        const fallbackTrack2 = clip.metadata?.audio?.track2
         const fallbackTrimStart = clip.metadata?.trim?.start ?? 0
         const fallbackTrimEnd = clip.metadata?.trim?.end ?? resolvedMetadata.duration ?? 0
         const fallbackPlayhead = clip.metadata?.playheadPosition ?? 0
+        const hydratedAudio = buildInitialTracks(
+          clipMetadata ?? clip.metadata,
+          resolvedMetadata.audioTracks
+        )
 
         isVideoDurationSetRef.current = false
         isTrimEndFromMetadataRef.current = clip.metadata?.trim?.end !== undefined
@@ -288,12 +396,8 @@ export const Editor: FC<EditorProps> = ({
         setDuration(resolvedMetadata.duration || 0)
         setTrimStart(fallbackTrimStart)
         setTrimEnd(fallbackTrimEnd)
-        setAudioTrack1(resolveAudioEnabled(fallbackTrack1))
-        setAudioTrack2(resolveAudioEnabled(fallbackTrack2))
-        setAudioTrack1Muted(resolveAudioMuted(fallbackTrack1))
-        setAudioTrack2Muted(resolveAudioMuted(fallbackTrack2))
-        setAudioTrack1Volume(resolveAudioVolume(fallbackTrack1))
-        setAudioTrack2Volume(resolveAudioVolume(fallbackTrack2))
+        setEditorTracks(hydratedAudio.tracks)
+        setAudioMode(hydratedAudio.mode)
         setIsFavorite(Boolean(clip.metadata?.favorite))
         setTags(Array.isArray(clip.metadata?.tags) ? clip.metadata.tags : [])
         setGame(typeof clip.metadata?.game === 'string' ? clip.metadata.game : '')
@@ -310,18 +414,6 @@ export const Editor: FC<EditorProps> = ({
             setTrimStart(Math.max(0, toFiniteNumber(clipMetadata.trim.start)))
             setTrimEnd(Math.max(0, toFiniteNumber(clipMetadata.trim.end)))
             isTrimEndFromMetadataRef.current = true
-          }
-
-          // Apply audio settings
-          if (clipMetadata.audio) {
-            const track1State = clipMetadata.audio.track1
-            const track2State = clipMetadata.audio.track2
-            setAudioTrack1(resolveAudioEnabled(track1State))
-            setAudioTrack2(resolveAudioEnabled(track2State))
-            setAudioTrack1Muted(resolveAudioMuted(track1State))
-            setAudioTrack2Muted(resolveAudioMuted(track2State))
-            setAudioTrack1Volume(resolveAudioVolume(track1State))
-            setAudioTrack2Volume(resolveAudioVolume(track2State))
           }
 
           // Apply favorite and tags
@@ -374,14 +466,45 @@ export const Editor: FC<EditorProps> = ({
   useEffect(() => {
     hasRetriedAudioDecodeRef.current = false
     forceAudioReextractRef.current = false
-    setAudioTrack1Src(null)
-    setAudioTrack2Src(null)
+    setAudioTrackUrls({})
     setAudioError(null)
     setTrimError(null)
     setIsLoadingAudio(false)
+    setIsLoadingBackupTrack(false)
   }, [clip.id])
 
+  const isPerAppClip = useMemo(
+    () => editorTracks.some(t => t.role === 'game' || t.role === 'custom'),
+    [editorTracks]
+  )
+  const activePerAppTracks = useMemo(
+    () =>
+      editorTracks.filter(t => (t.role === 'game' || t.role === 'custom') && t.hasAudio !== false),
+    [editorTracks]
+  )
+  const hasAnyPerAppAudio = activePerAppTracks.length > 0
+  const systemBackupTrack = useMemo(
+    () => editorTracks.find(t => t.role === 'system-backup'),
+    [editorTracks]
+  )
+  const micTrack = useMemo(() => editorTracks.find(t => t.role === 'microphone'), [editorTracks])
+  const isTrackEffectivelyEnabled = useCallback(
+    (track: ClipAudioTrackMetadata): boolean => {
+      if (!track.enabled) return false
+      if (!isPerAppClip) return true
+      if (track.role === 'microphone') return true
+      if (track.role === 'system-backup') return audioMode === 'system-backup'
+      if (track.role === 'game' || track.role === 'custom') {
+        return audioMode === 'per-app' && track.hasAudio !== false
+      }
+      return true
+    },
+    [isPerAppClip, audioMode]
+  )
+
   const buildEditorMetadata = useCallback((): ClipMetadata => {
+    const t1 = editorTracks.find(t => t.index === 1)
+    const t2 = editorTracks.find(t => t.index === 2)
     return {
       favorite: isFavorite,
       tags,
@@ -391,16 +514,20 @@ export const Editor: FC<EditorProps> = ({
         end: clampedTrimEnd,
       },
       audio: {
+        ...(isPerAppClip
+          ? { mode: audioMode === 'system-backup' ? 'system-backup' : 'per-app' }
+          : {}),
         track1: {
-          enabled: audioTrack1,
-          muted: audioTrack1Muted,
-          volume: audioTrack1Volume,
+          enabled: t1 ? isTrackEffectivelyEnabled(t1) : true,
+          muted: t1 ? t1.muted : false,
+          volume: t1 ? t1.volume : 0.7,
         },
         track2: {
-          enabled: audioTrack2,
-          muted: audioTrack2Muted,
-          volume: audioTrack2Volume,
+          enabled: t2 ? isTrackEffectivelyEnabled(t2) : true,
+          muted: t2 ? t2.muted : false,
+          volume: t2 ? t2.volume : 0.7,
         },
+        ...(isPerAppClip ? { tracks: editorTracks } : {}),
       },
       playheadPosition: clamp(
         toFiniteNumber(videoRef.current?.currentTime ?? clampedCurrentTime),
@@ -415,12 +542,10 @@ export const Editor: FC<EditorProps> = ({
     game,
     clampedTrimStart,
     clampedTrimEnd,
-    audioTrack1,
-    audioTrack2,
-    audioTrack1Muted,
-    audioTrack2Muted,
-    audioTrack1Volume,
-    audioTrack2Volume,
+    isPerAppClip,
+    audioMode,
+    editorTracks,
+    isTrackEffectivelyEnabled,
     clampedCurrentTime,
     safeDuration,
   ])
@@ -531,38 +656,58 @@ export const Editor: FC<EditorProps> = ({
     }
     hasRetriedAudioDecodeRef.current = true
     forceAudioReextractRef.current = true
-    setAudioTrack1Src(null)
-    setAudioTrack2Src(null)
+    setAudioTrackUrls({})
     setAudioExtractionKey(key => key + 1)
   }, [])
 
+  const streamingTracks = useMemo<StreamingAudioTrack[]>(
+    () =>
+      editorTracks.map(track => {
+        const active = isTrackEffectivelyEnabled(track) && !track.muted
+        return {
+          id: track.index,
+          url: audioTrackUrls[track.index] ?? null,
+          gain: active ? track.volume : 0,
+        }
+      }),
+    [editorTracks, audioTrackUrls, isTrackEffectivelyEnabled]
+  )
+
   const { startAudioPlayback, stopAudioPlayback, syncAudioPlayback, releaseAudioPlayback } =
-    useStreamingAudio(
-      videoRef,
-      audioTrack1Src,
-      audioTrack2Src,
-      audioTrack1Muted || !audioTrack1 ? 0 : audioTrack1Volume,
-      audioTrack2Muted || !audioTrack2 ? 0 : audioTrack2Volume,
-      handleAudioError
-    )
+    useStreamingAudio(videoRef, streamingTracks, handleAudioError)
   startAudioPlaybackRef.current = startAudioPlayback
 
-  // Extract audio tracks on mount
+  // Extract active audio tracks on mount / clip change.
+  // For per-app clips in per-app mode, Track 1 (System Audio Backup) is extracted lazily only if toggled ON.
   useEffect(() => {
+    if (!isEditorHydrated) return
     let cancelled = false
 
     void (async () => {
-      setAudioTrack1Src(null)
-      setAudioTrack2Src(null)
+      setAudioTrackUrls({})
       setAudioError(null)
 
       if (!window.electronAPI?.extractAudioTracks || resolvedMetadata.audioTracks < 1) {
         if (!cancelled) {
-          setAudioTrack1Src(null)
-          setAudioTrack2Src(null)
+          setAudioTrackUrls({})
         }
         forceAudioReextractRef.current = false
         return
+      }
+
+      // Decide initial track indices to extract
+      let trackIndices: number[] | undefined
+      if (isPerAppClip) {
+        if (audioMode === 'per-app') {
+          const wanted = new Set<number>()
+          if (micTrack && micTrack.hasAudio !== false) wanted.add(micTrack.index)
+          for (const t of activePerAppTracks) wanted.add(t.index)
+          trackIndices = Array.from(wanted).sort((a, b) => a - b)
+        } else {
+          const wanted = new Set<number>([1])
+          if (micTrack && micTrack.hasAudio !== false) wanted.add(micTrack.index)
+          trackIndices = Array.from(wanted).sort((a, b) => a - b)
+        }
       }
 
       setIsLoadingAudio(true)
@@ -571,7 +716,10 @@ export const Editor: FC<EditorProps> = ({
         const result: AudioTrackUrls = await window.electronAPI.extractAudioTracks(
           clip.id,
           clip.path,
-          forceReextract ? { forceReextract: true } : undefined
+          {
+            ...(forceReextract ? { forceReextract: true } : {}),
+            ...(trackIndices && trackIndices.length > 0 ? { trackIndices } : {}),
+          }
         )
 
         if (forceReextract) {
@@ -580,17 +728,22 @@ export const Editor: FC<EditorProps> = ({
 
         if (!cancelled) {
           if (result.error) throw new Error(result.error)
-          const nextTrack1Src =
-            typeof result.track1 === 'string' && result.track1.trim().length > 0
-              ? result.track1
-              : null
-          const nextTrack2Src =
-            typeof result.track2 === 'string' && result.track2.trim().length > 0
-              ? result.track2
-              : null
-
-          setAudioTrack1Src(nextTrack1Src)
-          setAudioTrack2Src(nextTrack2Src)
+          const urls: Record<number, string> = {}
+          if (result.tracks) {
+            for (const [k, v] of Object.entries(result.tracks)) {
+              const num = Number(k)
+              if (Number.isInteger(num) && typeof v === 'string' && v.trim().length > 0) {
+                urls[num] = v
+              }
+            }
+          }
+          if (!urls[1] && typeof result.track1 === 'string' && result.track1.trim().length > 0) {
+            urls[1] = result.track1
+          }
+          if (!urls[2] && typeof result.track2 === 'string' && result.track2.trim().length > 0) {
+            urls[2] = result.track2
+          }
+          setAudioTrackUrls(urls)
         }
       } catch (error) {
         if (!cancelled)
@@ -608,7 +761,7 @@ export const Editor: FC<EditorProps> = ({
       cancelled = true
       void window.electronAPI.cancelAudioExtraction(clip.id)
     }
-  }, [clip.id, clip.path, resolvedMetadata.audioTracks, audioExtractionKey])
+  }, [clip.id, clip.path, resolvedMetadata.audioTracks, audioExtractionKey, isEditorHydrated])
 
   const { previousClip, nextClip } = useMemo(() => {
     if (!getAdjacentClip) {
@@ -931,34 +1084,116 @@ export const Editor: FC<EditorProps> = ({
     [duration, isPlaying, startAudioPlayback, updateLoopIntent]
   )
 
-  const toggleAudioTrack1Mute = useCallback(() => {
-    setAudioTrack1Muted(!audioTrack1Muted)
-  }, [audioTrack1Muted])
-
-  const toggleAudioTrack2Mute = useCallback(() => {
-    setAudioTrack2Muted(!audioTrack2Muted)
-  }, [audioTrack2Muted])
-
-  const handleAudioTrack1VolumeChange = useCallback(
-    (e: React.ChangeEvent<HTMLInputElement>) => {
-      const newVolume = parseFloat(e.target.value)
-      setAudioTrack1Volume(newVolume)
-      if (newVolume > 0 && audioTrack1Muted) {
-        setAudioTrack1Muted(false)
+  const lazyExtractTracks = useCallback(
+    async (indices: number[]) => {
+      const missing = indices.filter(idx => !audioTrackUrls[idx])
+      if (missing.length === 0 || !window.electronAPI?.extractAudioTracks) return
+      setIsLoadingBackupTrack(true)
+      try {
+        const result = await window.electronAPI.extractAudioTracks(clip.id, clip.path, {
+          trackIndices: missing,
+        })
+        if (!result.error) {
+          setAudioTrackUrls(prev => {
+            const next = { ...prev }
+            if (result.tracks) {
+              for (const [k, v] of Object.entries(result.tracks)) {
+                const num = Number(k)
+                if (Number.isInteger(num) && typeof v === 'string' && v.trim()) {
+                  next[num] = v
+                }
+              }
+            }
+            if (!next[1] && result.track1) next[1] = result.track1
+            if (!next[2] && result.track2) next[2] = result.track2
+            return next
+          })
+        }
+      } catch (error) {
+        console.error('Failed to lazily extract audio track(s):', error)
+      } finally {
+        setIsLoadingBackupTrack(false)
       }
     },
-    [audioTrack1Muted]
+    [audioTrackUrls, clip.id, clip.path]
   )
 
-  const handleAudioTrack2VolumeChange = useCallback(
-    (e: React.ChangeEvent<HTMLInputElement>) => {
-      const newVolume = parseFloat(e.target.value)
-      setAudioTrack2Volume(newVolume)
-      if (newVolume > 0 && audioTrack2Muted) {
-        setAudioTrack2Muted(false)
+  const handleToggleTrackEnabled = useCallback(
+    (trackIndex: number, enabled: boolean) => {
+      const target = editorTracks.find(t => t.index === trackIndex)
+      if (!target) return
+
+      // If turning on a per-app track while System Backup is active, switch back to per-app mode cleanly
+      if (
+        enabled &&
+        isPerAppClip &&
+        audioMode === 'system-backup' &&
+        (target.role === 'game' || target.role === 'custom')
+      ) {
+        setAudioMode('per-app')
+        setEditorTracks(prev =>
+          prev.map(t => {
+            if (t.role === 'system-backup') return { ...t, enabled: false, muted: true }
+            if (t.index === trackIndex) return { ...t, enabled: true, muted: false }
+            return t
+          })
+        )
+        void lazyExtractTracks([trackIndex])
+        return
+      }
+
+      setEditorTracks(prev => prev.map(t => (t.index === trackIndex ? { ...t, enabled } : t)))
+      if (enabled && !audioTrackUrls[trackIndex]) {
+        void lazyExtractTracks([trackIndex])
       }
     },
-    [audioTrack2Muted]
+    [audioMode, audioTrackUrls, editorTracks, isPerAppClip, lazyExtractTracks]
+  )
+
+  const handleToggleTrackMute = useCallback((trackIndex: number) => {
+    setEditorTracks(prev => prev.map(t => (t.index === trackIndex ? { ...t, muted: !t.muted } : t)))
+  }, [])
+
+  const handleTrackVolumeChange = useCallback((trackIndex: number, newVolume: number) => {
+    setEditorTracks(prev =>
+      prev.map(t =>
+        t.index === trackIndex
+          ? { ...t, volume: newVolume, muted: newVolume > 0 && t.muted ? false : t.muted }
+          : t
+      )
+    )
+  }, [])
+
+  const handleToggleSystemBackup = useCallback(
+    (useBackup: boolean) => {
+      if (!isPerAppClip) return
+      if (useBackup) {
+        setAudioMode('system-backup')
+        setEditorTracks(prev =>
+          prev.map(t => {
+            if (t.role === 'system-backup') return { ...t, enabled: true, muted: false }
+            if (t.role === 'game' || t.role === 'custom') return { ...t, muted: true }
+            return t
+          })
+        )
+        void lazyExtractTracks([1])
+      } else if (hasAnyPerAppAudio) {
+        setAudioMode('per-app')
+        const perAppIndices: number[] = []
+        setEditorTracks(prev =>
+          prev.map(t => {
+            if (t.role === 'system-backup') return { ...t, enabled: false, muted: true }
+            if ((t.role === 'game' || t.role === 'custom') && t.hasAudio !== false) {
+              perAppIndices.push(t.index)
+              return { ...t, enabled: true, muted: false }
+            }
+            return t
+          })
+        )
+        void lazyExtractTracks(perAppIndices)
+      }
+    },
+    [hasAnyPerAppAudio, isPerAppClip, lazyExtractTracks]
   )
 
   const toggleFullscreen = useCallback(() => {
@@ -1061,8 +1296,7 @@ export const Editor: FC<EditorProps> = ({
       saveTimeoutRef.current = null
     }
     releaseAudioPlayback()
-    setAudioTrack1Src(null)
-    setAudioTrack2Src(null)
+    setAudioTrackUrls({})
     stopRafLoop()
     const video = videoRef.current
     const position = video?.currentTime ?? currentTime
@@ -1109,16 +1343,25 @@ export const Editor: FC<EditorProps> = ({
       const baseFilename = clip.filename.replace('.mp4', '')
       const exportFilename = `${baseFilename}_export_${timestamp}.mp4`
 
+      const t1 = editorTracks.find(t => t.index === 1)
+      const t2 = editorTracks.find(t => t.index === 2)
+      const exportAudioTracks = editorTracks.map(t => ({
+        index: t.index,
+        enabled: isTrackEffectivelyEnabled(t) && !t.muted,
+        volume: t.muted ? 0 : t.volume,
+      }))
+
       // Export to fixed location: ClipVault/exported-clips/
       const exportResult = await window.electronAPI.editor.exportClip({
         clipPath: clip.path,
         exportFilename,
         trimStart,
         trimEnd,
-        audioTrack1,
-        audioTrack2,
-        audioTrack1Volume: audioTrack1Muted ? 0 : audioTrack1Volume,
-        audioTrack2Volume: audioTrack2Muted ? 0 : audioTrack2Volume,
+        audioTrack1: t1 ? isTrackEffectivelyEnabled(t1) && !t1.muted : false,
+        audioTrack2: t2 ? isTrackEffectivelyEnabled(t2) && !t2.muted : false,
+        audioTrack1Volume: t1 && !t1.muted ? t1.volume : 0,
+        audioTrack2Volume: t2 && !t2.muted ? t2.volume : 0,
+        audioTracks: exportAudioTracks,
         targetSizeMB,
         exportCodec,
         exportFps: exportFps !== 'original' ? exportFps : undefined,
@@ -1162,12 +1405,8 @@ export const Editor: FC<EditorProps> = ({
     clip.filename,
     trimStart,
     trimEnd,
-    audioTrack1,
-    audioTrack2,
-    audioTrack1Volume,
-    audioTrack2Volume,
-    audioTrack1Muted,
-    audioTrack2Muted,
+    editorTracks,
+    isTrackEffectivelyEnabled,
     targetSizeMB,
     exportCodec,
     exportFps,
@@ -1202,8 +1441,7 @@ export const Editor: FC<EditorProps> = ({
       // Stop all playback before trimming
       setIsPlaying(false)
       releaseAudioPlayback()
-      setAudioTrack1Src(null)
-      setAudioTrack2Src(null)
+      setAudioTrackUrls({})
       stopRafLoop()
       if (videoRef.current) {
         videoRef.current.pause()
@@ -1235,22 +1473,15 @@ export const Editor: FC<EditorProps> = ({
         // Notify library of changes
         if (onSave) {
           onSave(clip.id, {
-            favorite: isFavorite,
-            tags,
-            game,
+            ...buildEditorMetadata(),
             trim: { start: 0, end: result.newDuration },
-            audio: {
-              track1: { enabled: audioTrack1, muted: audioTrack1Muted, volume: audioTrack1Volume },
-              track2: { enabled: audioTrack2, muted: audioTrack2Muted, volume: audioTrack2Volume },
-            },
             playheadPosition: 0,
             lastModified: new Date().toISOString(),
           })
         }
 
         // Clear audio caches and trigger re-extraction
-        setAudioTrack1Src(null)
-        setAudioTrack2Src(null)
+        setAudioTrackUrls({})
         hasRetriedAudioDecodeRef.current = false
         forceAudioReextractRef.current = true
         setAudioExtractionKey(k => k + 1)
@@ -1282,15 +1513,7 @@ export const Editor: FC<EditorProps> = ({
     clip.filename,
     trimStart,
     trimEnd,
-    isFavorite,
-    tags,
-    game,
-    audioTrack1,
-    audioTrack2,
-    audioTrack1Muted,
-    audioTrack2Muted,
-    audioTrack1Volume,
-    audioTrack2Volume,
+    buildEditorMetadata,
     releaseAudioPlayback,
     stopRafLoop,
     flushPendingEditorState,
@@ -1639,101 +1862,201 @@ export const Editor: FC<EditorProps> = ({
               Audio Tracks
             </h3>
             <div className="space-y-2">
-              {/* Track 1 - Desktop */}
-              <div
-                className={`rounded-lg p-3 ${audioTrack1 ? 'bg-background-tertiary' : 'bg-background-tertiary/50'}`}
-              >
-                <label className="flex cursor-pointer items-center gap-3">
-                  <input
-                    type="checkbox"
-                    checked={audioTrack1}
-                    onChange={e => setAudioTrack1(e.target.checked)}
-                    className="h-4 w-4 accent-accent-primary"
-                  />
-                  <span
-                    className={`text-sm ${audioTrack1 ? 'text-text-secondary' : 'text-text-muted'}`}
-                  >
-                    Desktop Audio
-                  </span>
-                </label>
-                {audioTrack1Src && (
-                  <div className="mt-2 flex items-center gap-2">
-                    <button
-                      onClick={toggleAudioTrack1Mute}
-                      disabled={!audioTrack1}
-                      className={`rounded p-1 transition-colors hover:bg-background-primary ${
-                        audioTrack1 ? 'text-text-muted' : 'cursor-not-allowed text-text-muted/50'
-                      }`}
-                    >
-                      {!audioTrack1 || audioTrack1Muted || audioTrack1Volume === 0 ? (
-                        <VolumeX className="h-3 w-3" />
-                      ) : (
-                        <Volume2 className="h-3 w-3" />
-                      )}
-                    </button>
-                    <input
-                      type="range"
-                      min="0"
-                      max="1"
-                      step="0.1"
-                      value={audioTrack1Muted ? 0 : audioTrack1Volume}
-                      onChange={handleAudioTrack1VolumeChange}
-                      disabled={!audioTrack1}
-                      className="flex-1 accent-accent-primary disabled:opacity-50"
-                    />
-                  </div>
-                )}
-              </div>
+              {(() => {
+                const renderTrackIcon = (track: ClipAudioTrackMetadata) => {
+                  if (track.role === 'game')
+                    return <Gamepad2 className="h-3.5 w-3.5 shrink-0 text-accent-primary" />
+                  if (track.role === 'microphone')
+                    return <Mic className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+                  if (track.id === 'voice')
+                    return <Headphones className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+                  if (track.id === 'music')
+                    return <Music className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+                  if (track.id === 'browser')
+                    return <Globe className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+                  return <Volume2 className="h-3.5 w-3.5 shrink-0 text-text-muted" />
+                }
 
-              {/* Track 2 - Microphone */}
-              <div
-                className={`rounded-lg p-3 ${audioTrack2 ? 'bg-background-tertiary' : 'bg-background-tertiary/50'}`}
-              >
-                <label className="flex cursor-pointer items-center gap-3">
-                  <input
-                    type="checkbox"
-                    checked={audioTrack2}
-                    onChange={e => setAudioTrack2(e.target.checked)}
-                    className="h-4 w-4 accent-accent-primary"
-                  />
-                  <span
-                    className={`text-sm ${audioTrack2 ? 'text-text-secondary' : 'text-text-muted'}`}
-                  >
-                    Microphone
-                  </span>
-                </label>
-                {audioTrack2Src && (
-                  <div className="mt-2 flex items-center gap-2">
-                    <button
-                      onClick={toggleAudioTrack2Mute}
-                      disabled={!audioTrack2}
-                      className={`rounded p-1 transition-colors hover:bg-background-primary ${
-                        audioTrack2 ? 'text-text-muted' : 'cursor-not-allowed text-text-muted/50'
+                // Visible primary tracks:
+                // - Classic clip: Track 1 (Desktop Audio) + Track 2 (Microphone)
+                // - Per-App clip: Active per-app tracks (hasAudio !== false) + Microphone
+                const visibleMainTracks = isPerAppClip
+                  ? [
+                      ...activePerAppTracks,
+                      ...(micTrack && micTrack.hasAudio !== false ? [micTrack] : []),
+                    ]
+                  : editorTracks
+
+                return visibleMainTracks.map(track => {
+                  const effectiveEnabled = isTrackEffectivelyEnabled(track)
+                  const trackSrc = audioTrackUrls[track.index]
+                  const subtitle = track.role === 'custom' ? formatAppSubtitle(track.apps) : ''
+                  const showSubtitle =
+                    subtitle.length > 0 && subtitle.toLowerCase() !== track.label.toLowerCase()
+
+                  return (
+                    <div
+                      key={track.index}
+                      className={`rounded-lg p-3 ring-1 ring-inset ring-white/[0.04] transition-opacity ${
+                        effectiveEnabled
+                          ? 'bg-background-tertiary'
+                          : 'bg-background-tertiary/50 opacity-70'
                       }`}
                     >
-                      {!audioTrack2 || audioTrack2Muted || audioTrack2Volume === 0 ? (
-                        <VolumeX className="h-3 w-3" />
-                      ) : (
-                        <Volume2 className="h-3 w-3" />
+                      <label className="flex cursor-pointer items-center gap-2.5">
+                        <input
+                          type="checkbox"
+                          checked={effectiveEnabled}
+                          onChange={e => handleToggleTrackEnabled(track.index, e.target.checked)}
+                          className="h-4 w-4 accent-accent-primary"
+                        />
+                        {renderTrackIcon(track)}
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className={`truncate text-sm font-medium ${
+                              effectiveEnabled ? 'text-text-primary' : 'text-text-muted'
+                            }`}
+                          >
+                            {track.label}
+                          </div>
+                          {showSubtitle && (
+                            <div className="truncate text-[11px] text-text-muted">{subtitle}</div>
+                          )}
+                        </div>
+                      </label>
+                      {(trackSrc || effectiveEnabled) && (
+                        <div className="mt-2 flex items-center gap-2">
+                          <button
+                            onClick={() => handleToggleTrackMute(track.index)}
+                            disabled={!effectiveEnabled}
+                            aria-label={`${track.muted ? 'Unmute' : 'Mute'} ${track.label}`}
+                            title={track.muted ? 'Unmute' : 'Mute'}
+                            className={`rounded p-1 transition-colors hover:bg-background-primary ${
+                              effectiveEnabled
+                                ? 'text-text-muted hover:text-text-primary'
+                                : 'cursor-not-allowed text-text-muted/50'
+                            }`}
+                          >
+                            {!effectiveEnabled || track.muted || track.volume === 0 ? (
+                              <VolumeX className="h-3 w-3" />
+                            ) : (
+                              <Volume2 className="h-3 w-3" />
+                            )}
+                          </button>
+                          <input
+                            type="range"
+                            min="0"
+                            max="1"
+                            step="0.05"
+                            value={track.muted ? 0 : track.volume}
+                            onChange={e =>
+                              handleTrackVolumeChange(track.index, parseFloat(e.target.value))
+                            }
+                            disabled={!effectiveEnabled}
+                            aria-label={`${track.label} volume`}
+                            className="flex-1 accent-accent-primary disabled:opacity-50"
+                          />
+                          <span className="w-8 shrink-0 text-right text-[11px] tabular-nums text-text-muted">
+                            {Math.round((track.muted ? 0 : track.volume) * 100)}%
+                          </span>
+                        </div>
                       )}
-                    </button>
-                    <input
-                      type="range"
-                      min="0"
-                      max="1"
-                      step="0.1"
-                      value={audioTrack2Muted ? 0 : audioTrack2Volume}
-                      onChange={handleAudioTrack2VolumeChange}
-                      disabled={!audioTrack2}
-                      className="flex-1 accent-accent-primary disabled:opacity-50"
-                    />
+                    </div>
+                  )
+                })
+              })()}
+
+              {/* System Audio (Backup) switch for per-app multi-track clips */}
+              {isPerAppClip && systemBackupTrack && (
+                <div
+                  className={`mt-3 rounded-lg border p-3 transition-colors ${
+                    audioMode === 'system-backup'
+                      ? 'border-accent-primary/50 bg-accent-primary/10'
+                      : 'border-border bg-background-tertiary/40'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <ShieldCheck
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          audioMode === 'system-backup' ? 'text-accent-primary' : 'text-text-muted'
+                        }`}
+                      />
+                      <span className="truncate text-xs font-medium text-text-secondary">
+                        System Audio (Backup)
+                      </span>
+                    </div>
+                    <label className="relative inline-flex shrink-0 cursor-pointer items-center">
+                      <input
+                        type="checkbox"
+                        checked={audioMode === 'system-backup'}
+                        disabled={!hasAnyPerAppAudio && audioMode === 'system-backup'}
+                        onChange={e => handleToggleSystemBackup(e.target.checked)}
+                        aria-label="Use System Audio (Backup) instead of per-app tracks"
+                        className="peer sr-only"
+                      />
+                      <div className="relative h-5 w-9 rounded-full bg-background-primary after:absolute after:left-[2px] after:top-[2px] after:h-4 after:w-4 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[18px] peer-disabled:opacity-60" />
+                    </label>
                   </div>
-                )}
-              </div>
+                  <p className="mt-1.5 text-[11px] leading-snug text-text-muted">
+                    {!hasAnyPerAppAudio
+                      ? 'No per-app tracks had audio in this clip — full system backup enabled automatically.'
+                      : audioMode === 'system-backup'
+                        ? 'Using full desktop mix (per-app tracks muted to prevent double audio).'
+                        : 'Full desktop safety net. Turn on to mute per-app tracks and use system audio instead.'}
+                  </p>
+                  {audioMode === 'system-backup' && (
+                    <div className="mt-2 flex items-center gap-2">
+                      {isLoadingBackupTrack && !audioTrackUrls[1] ? (
+                        <div className="flex items-center gap-1.5 text-[11px] text-text-muted">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          Loading backup track...
+                        </div>
+                      ) : (
+                        <>
+                          <button
+                            onClick={() => handleToggleTrackMute(1)}
+                            aria-label={`${systemBackupTrack.muted ? 'Unmute' : 'Mute'} System Audio (Backup)`}
+                            title={systemBackupTrack.muted ? 'Unmute' : 'Mute'}
+                            className="rounded p-1 text-text-muted transition-colors hover:bg-background-primary hover:text-text-primary"
+                          >
+                            {systemBackupTrack.muted || systemBackupTrack.volume === 0 ? (
+                              <VolumeX className="h-3 w-3" />
+                            ) : (
+                              <Volume2 className="h-3 w-3" />
+                            )}
+                          </button>
+                          <input
+                            type="range"
+                            min="0"
+                            max="1"
+                            step="0.05"
+                            value={systemBackupTrack.muted ? 0 : systemBackupTrack.volume}
+                            onChange={e => handleTrackVolumeChange(1, parseFloat(e.target.value))}
+                            aria-label="System Audio (Backup) volume"
+                            className="flex-1 accent-accent-primary"
+                          />
+                          <span className="w-8 shrink-0 text-right text-[11px] tabular-nums text-text-muted">
+                            {Math.round(
+                              (systemBackupTrack.muted ? 0 : systemBackupTrack.volume) * 100
+                            )}
+                            %
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
-            {(!audioTrack1 || !audioTrack2) && (
-              <p className="text-text-warning mt-2 text-xs">
-                Disabled tracks are muted during editing and excluded from export
+            {editorTracks.some(
+              t =>
+                (t.role !== 'system-backup' || audioMode === 'system-backup') &&
+                t.hasAudio !== false &&
+                (!isTrackEffectivelyEnabled(t) || t.muted)
+            ) && (
+              <p className="mt-2 text-xs text-amber-400/90">
+                Muted or disabled tracks are excluded from export
               </p>
             )}
           </div>
@@ -1756,7 +2079,12 @@ export const Editor: FC<EditorProps> = ({
               <div className="flex justify-between">
                 <span>Audio Tracks</span>
                 <span className="text-text-secondary">
-                  {(audioTrack1 ? 1 : 0) + (audioTrack2 ? 1 : 0)} active
+                  {
+                    editorTracks.filter(
+                      t => isTrackEffectivelyEnabled(t) && !t.muted && t.volume > 0
+                    ).length
+                  }{' '}
+                  active
                 </span>
               </div>
               <div className="flex items-center justify-between">

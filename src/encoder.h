@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 #include "obs_core.h"  // For obs_encoder_t and obs_data_t
 
 namespace clipvault {
@@ -24,8 +25,12 @@ public:
 
     // Get encoders for output setup
     obs_encoder_t* get_video_encoder() const { return video_encoder_; }
-    obs_encoder_t* get_audio_encoder_track1() const { return audio_encoder_1_; }
-    obs_encoder_t* get_audio_encoder_track2() const { return audio_encoder_2_; }
+    size_t audio_encoder_count() const { return audio_encoders_.size(); }
+    obs_encoder_t* get_audio_encoder(size_t idx) const {
+        return idx < audio_encoders_.size() ? audio_encoders_[idx] : nullptr;
+    }
+    obs_encoder_t* get_audio_encoder_track1() const { return get_audio_encoder(0); }
+    obs_encoder_t* get_audio_encoder_track2() const { return get_audio_encoder(1); }
 
     // Get encoder name (for logging)
     const std::string& encoder_name() const { return encoder_name_; }
@@ -56,8 +61,7 @@ private:
         bool adaptive_quantization);
 
     obs_encoder_t* video_encoder_ = nullptr;
-    obs_encoder_t* audio_encoder_1_ = nullptr;  // Track 1: Desktop audio
-    obs_encoder_t* audio_encoder_2_ = nullptr;  // Track 2: Microphone
+    std::vector<obs_encoder_t*> audio_encoders_; // Contiguous mixer indices 0..(N-1), up to 6
 
     bool initialized_ = false;
     std::string last_error_;

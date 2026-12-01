@@ -28,6 +28,7 @@ public:
     obs_source_t* get_video_source() const { return video_source_; }
     obs_source_t* get_desktop_audio() const { return desktop_audio_; }
     obs_source_t* get_microphone() const { return microphone_; }
+    size_t total_audio_tracks() const;
     
     // Get the source connected to the OBS video mix and replay output.
     obs_source_t* get_output_source() const;

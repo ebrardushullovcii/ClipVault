@@ -18,6 +18,33 @@ export interface AudioTrackState {
 
 export type AudioTrackSetting = boolean | AudioTrackState
 
+export type PerAppTrackRole = 'game' | 'custom'
+
+export interface PerAppTrackConfig {
+  id: string
+  name: string
+  role: PerAppTrackRole
+  enabled: boolean
+  apps: string[]
+}
+
+export interface CustomGameConfig {
+  name: string
+  executable: string
+}
+
+export interface ClipAudioTrackMetadata {
+  index: number // 1-based MP4 audio track index (1..6)
+  id: string
+  label: string
+  role: 'system' | 'system-backup' | 'microphone' | 'game' | 'custom'
+  apps?: string[]
+  hasAudio?: boolean
+  enabled: boolean
+  muted: boolean
+  volume: number
+}
+
 export interface ClipMetadata {
   favorite?: boolean
   tags?: string[]
@@ -27,8 +54,10 @@ export interface ClipMetadata {
     end: number
   }
   audio?: {
+    mode?: 'per-app' | 'system-backup'
     track1?: AudioTrackSetting
     track2?: AudioTrackSetting
+    tracks?: ClipAudioTrackMetadata[]
   }
   playheadPosition?: number
   lastModified?: string
@@ -47,7 +76,41 @@ export interface ClipInfo {
 export interface AudioTrackUrls {
   track1?: string
   track2?: string
+  tracks?: Record<number, string>
+  trackCount?: number
   error?: string
+}
+
+export interface RunningAudioAppInfo {
+  executable: string
+  displayName: string
+  hasAudioSession: boolean
+  category: 'voice' | 'music' | 'browser' | 'media' | 'other'
+  isGame: boolean
+  gameName?: string
+}
+
+export interface InstalledAudioAppInfo {
+  executable: string
+  displayName: string
+  category: 'voice' | 'music' | 'browser' | 'media' | 'other'
+  suggestedTrack?: string
+  installed: boolean
+}
+
+export interface InstalledGameInfo {
+  name: string
+  executable: string
+  installDir: string
+  source: string
+}
+
+export interface AudioAppsDiscoveryResult {
+  loopbackSupported: boolean
+  runningApps: RunningAudioAppInfo[]
+  installedApps: InstalledAudioAppInfo[]
+  catalogApps?: InstalledAudioAppInfo[]
+  installedGames: InstalledGameInfo[]
 }
 
 // Editor state for persistence (saved in clips-metadata folder)
@@ -78,6 +141,12 @@ export interface AppSettings {
     microphone_enabled: boolean
     system_audio_device_id?: string
     microphone_device_id?: string
+    capture_mode?: 'classic' | 'per_app'
+    per_app_tracks?: PerAppTrackConfig[]
+  }
+  games?: {
+    custom_games?: CustomGameConfig[]
+    ignored_executables?: string[]
   }
   hotkey: {
     save_clip: string
@@ -132,6 +201,12 @@ export interface ExportDefaults {
   resolution: string
 }
 
+export interface ExportAudioTrackParam {
+  index: number // 1-based audio track index (1..6)
+  enabled: boolean
+  volume: number
+}
+
 export interface ExportParams {
   clipPath: string
   exportFilename: string
@@ -141,6 +216,7 @@ export interface ExportParams {
   audioTrack2: boolean
   audioTrack1Volume?: number
   audioTrack2Volume?: number
+  audioTracks?: ExportAudioTrackParam[]
   targetSizeMB?: number | 'original'
   exportCodec?: ExportCodec
   exportFps?: number
@@ -171,6 +247,7 @@ export interface AudioDeviceInfo {
 export interface DialogAPI {
   save: (options: Electron.SaveDialogOptions) => Promise<Electron.SaveDialogReturnValue>
   openFolder: () => Promise<Electron.OpenDialogReturnValue>
+  openExecutable: () => Promise<Electron.OpenDialogReturnValue>
 }
 
 export interface EditorAPI {
@@ -206,6 +283,7 @@ export interface ElectronAPI {
   getMonitors: () => Promise<MonitorInfo[]>
   getCaptureWindows: () => Promise<CaptureWindowInfo[]>
   getAudioDevices: (type: 'output' | 'input') => Promise<AudioDeviceInfo[]>
+  getAudioApps: () => Promise<AudioAppsDiscoveryResult>
   setStartup: (enabled: boolean) => Promise<{ success: boolean; error?: string }>
   getClipsList: () => Promise<ClipInfo[]>
   getClip: (clipId: string) => Promise<ClipInfo | null>
@@ -218,7 +296,7 @@ export interface ElectronAPI {
   extractAudioTracks: (
     clipId: string,
     videoPath: string,
-    options?: { forceReextract?: boolean }
+    options?: { forceReextract?: boolean; trackIndices?: number[] }
   ) => Promise<AudioTrackUrls>
   cancelAudioExtraction: (clipId: string) => Promise<void>
   getVideoFileUrl: (

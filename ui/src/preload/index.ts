@@ -20,6 +20,7 @@ const electronAPI: ElectronAPI = {
   getMonitors: () => ipcRenderer.invoke('system:getMonitors'),
   getCaptureWindows: () => ipcRenderer.invoke('system:getCaptureWindows'),
   getAudioDevices: (type: 'output' | 'input') => ipcRenderer.invoke('audio:getDevices', type),
+  getAudioApps: () => ipcRenderer.invoke('audio:getApps'),
 
   // Clips
   getClipsList: () => ipcRenderer.invoke('clips:getList'),
@@ -34,8 +35,11 @@ const electronAPI: ElectronAPI = {
   getVideoMetadata: (videoPath: string) => ipcRenderer.invoke('clips:getVideoMetadata', videoPath),
 
   // Audio tracks
-  extractAudioTracks: (clipId: string, videoPath: string, options?: { forceReextract?: boolean }) =>
-    ipcRenderer.invoke('audio:extractTracks', clipId, videoPath, options),
+  extractAudioTracks: (
+    clipId: string,
+    videoPath: string,
+    options?: { forceReextract?: boolean; trackIndices?: number[] }
+  ) => ipcRenderer.invoke('audio:extractTracks', clipId, videoPath, options),
   cancelAudioExtraction: (clipId: string) => ipcRenderer.invoke('audio:cancelExtraction', clipId),
 
   // Video loading
@@ -77,6 +81,7 @@ const electronAPI: ElectronAPI = {
   dialog: {
     save: (options: Electron.SaveDialogOptions) => ipcRenderer.invoke('dialog:save', options),
     openFolder: () => ipcRenderer.invoke('dialog:openFolder'),
+    openExecutable: () => ipcRenderer.invoke('dialog:openExecutable'),
   },
 
   editor: {

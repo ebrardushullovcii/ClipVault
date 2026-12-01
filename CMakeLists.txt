@@ -27,6 +27,9 @@ set(SOURCES
     src/encoder.cpp
     src/replay.cpp
     src/audio_devices.cpp
+    src/wasapi_loopback.cpp
+    src/game_catalog.cpp
+    src/app_audio.cpp
     src/game_detector.cpp
 )
 
@@ -56,6 +59,9 @@ target_link_libraries(ClipVault PRIVATE
     gdiplus
     psapi
     winmm
+    ole32
+    uuid
+    version
 )
 
 # Static linking to avoid C++ runtime mismatch

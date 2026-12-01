@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-01
+
+### Added
+
+- **Per-App Multi-Track Audio (up to 6 tracks):** Record isolated per-app tracks (`Game (Auto)`, `Voice Chat`, `Music`, `Browser`) alongside Microphone (Track 2) and an always-on System Audio safety backup (Track 1) using anti-cheat-safe Windows WASAPI Process Loopback.
+- **Dynamic Per-Clip Editor Mixer:** Automatically hides silent tracks per clip, labels the Game track with the detected game name, keeps `System Audio (Backup)` muted by default (auto-enabled when no per-app tracks captured audio), and supports lazy backup-track extraction and dynamic N-track export mixing with limiter headroom.
+- **PC App Scanner & Track Assignment Settings:** Scan running audio sessions, Microsoft Store apps, Windows Registry apps, and a 90+ premade popular-apps catalog to assign or move apps across tracks, rename or toggle track slots, or add any custom `.exe` via text input or file browser.
+- **Smart 4-Layer Local Game Detection & Rolling Window Tagging:** Detects installed games locally from Steam, Epic, Riot, GOG, Battle.net, Xbox manifests, Windows `GameConfigStore`, bundled game definitions, and read-only engine heuristics (Unity/Unreal/graphics imports), with Alt-Tab game locking, rolling clip-window tagging, and custom "Add as Game" / "Not a Game" overrides.
+
 ## [1.8.4] - 2026-10-30
 
 ### Fixed

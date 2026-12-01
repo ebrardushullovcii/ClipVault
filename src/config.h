@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace clipvault {
 
@@ -23,6 +24,16 @@ struct VideoConfig {
     int monitor = 0;
 };
 
+struct PerAppTrackConfig {
+    std::string id;       // e.g. "game", "voice", "music", "browser"
+    std::string name;     // User-facing label
+    std::string role;     // "game" or "custom"
+    bool enabled = true;
+    std::vector<std::string> apps; // Executable names (case-insensitive)
+};
+
+std::vector<PerAppTrackConfig> default_per_app_tracks();
+
 struct AudioConfig {
     int sample_rate = 48000;
     int bitrate = 160;
@@ -30,6 +41,18 @@ struct AudioConfig {
     bool microphone_enabled = true;
     std::string system_audio_device_id = "default";
     std::string microphone_device_id = "default";
+    std::string capture_mode = "classic"; // "classic" or "per_app"
+    std::vector<PerAppTrackConfig> per_app_tracks = default_per_app_tracks();
+};
+
+struct CustomGameConfig {
+    std::string name;
+    std::string executable;
+};
+
+struct GamesConfig {
+    std::vector<CustomGameConfig> custom_games;
+    std::vector<std::string> ignored_executables;
 };
 
 struct HotkeyConfig {
@@ -55,6 +78,7 @@ struct Config {
     int buffer_seconds = 120;
     VideoConfig video;
     AudioConfig audio;
+    GamesConfig games;
     HotkeyConfig hotkey;
     UIConfig ui;
     LauncherConfig launcher;
@@ -75,6 +99,7 @@ public:
     int buffer_seconds() const { return config_.buffer_seconds; }
     const VideoConfig& video() const { return config_.video; }
     const AudioConfig& audio() const { return config_.audio; }
+    const GamesConfig& games() const { return config_.games; }
     const HotkeyConfig& hotkey() const { return config_.hotkey; }
     const UIConfig& ui() const { return config_.ui; }
     const LauncherConfig& launcher() const { return config_.launcher; }

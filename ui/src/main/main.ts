@@ -997,6 +997,54 @@ async function maybeWarnAboutUnpackedBuild() {
 
 // IPC Handlers
 
+const defaultPerAppTracks = () => [
+  {
+    id: 'game',
+    name: 'Game',
+    role: 'game' as const,
+    enabled: true,
+    apps: [] as string[],
+  },
+  {
+    id: 'voice',
+    name: 'Voice Chat',
+    role: 'custom' as const,
+    enabled: true,
+    apps: [
+      'Discord.exe',
+      'DiscordPTB.exe',
+      'DiscordCanary.exe',
+      'ts3client_win64.exe',
+      'ts5client_win64.exe',
+      'Guilded.exe',
+      'Mumble.exe',
+    ],
+  },
+  {
+    id: 'music',
+    name: 'Music',
+    role: 'custom' as const,
+    enabled: true,
+    apps: ['Spotify.exe', 'AppleMusic.exe', 'TIDAL.exe', 'iTunes.exe', 'foobar2000.exe'],
+  },
+  {
+    id: 'browser',
+    name: 'Browser',
+    role: 'custom' as const,
+    enabled: true,
+    apps: [
+      'chrome.exe',
+      'msedge.exe',
+      'firefox.exe',
+      'brave.exe',
+      'opera.exe',
+      'vivaldi.exe',
+      'arc.exe',
+      'zen.exe',
+    ],
+  },
+]
+
 // Default settings object
 const defaultSettings = {
   output_path: defaultClipsPath,
@@ -1023,6 +1071,12 @@ const defaultSettings = {
     microphone_enabled: true,
     system_audio_device_id: 'default',
     microphone_device_id: 'default',
+    capture_mode: 'classic' as 'classic' | 'per_app',
+    per_app_tracks: defaultPerAppTracks(),
+  },
+  games: {
+    custom_games: [] as Array<{ name: string; executable: string }>,
+    ignored_executables: [] as string[],
   },
   hotkey: {
     save_clip: 'F9',
@@ -1085,6 +1139,10 @@ const normalizeSettings = (raw: unknown, fileExists: boolean) => {
     audio: {
       ...defaultSettings.audio,
       ...(base.audio && typeof base.audio === 'object' ? base.audio : {}),
+    },
+    games: {
+      ...defaultSettings.games,
+      ...(base.games && typeof base.games === 'object' ? base.games : {}),
     },
     hotkey: {
       ...defaultSettings.hotkey,
@@ -1157,6 +1215,69 @@ const normalizeSettings = (raw: unknown, fileExists: boolean) => {
   if (typeof merged.audio.microphone_device_id !== 'string') {
     merged.audio.microphone_device_id = 'default'
   }
+
+  merged.audio.capture_mode = merged.audio.capture_mode === 'per_app' ? 'per_app' : 'classic'
+
+  const rawPerAppTracks: unknown = merged.audio.per_app_tracks
+  if (!Array.isArray(rawPerAppTracks) || rawPerAppTracks.length === 0) {
+    merged.audio.per_app_tracks = defaultPerAppTracks()
+  } else {
+    merged.audio.per_app_tracks = rawPerAppTracks
+      .slice(0, 4)
+      .filter((t): t is Record<string, unknown> => Boolean(t && typeof t === 'object'))
+      .map((t, index) => {
+        const role: 'game' | 'custom' = t.role === 'game' ? 'game' : 'custom'
+        const id = typeof t.id === 'string' && t.id.trim() ? t.id.trim() : `track_${index + 1}`
+        const name =
+          typeof t.name === 'string' && t.name.trim()
+            ? t.name.trim()
+            : role === 'game'
+              ? 'Game'
+              : `Track ${index + 3}`
+        const enabled = typeof t.enabled === 'boolean' ? t.enabled : true
+        const apps = Array.isArray(t.apps)
+          ? Array.from(
+              new Set(
+                t.apps
+                  .filter((a): a is string => typeof a === 'string')
+                  .map(a => a.trim())
+                  .filter(Boolean)
+              )
+            )
+          : []
+        return { id, name, role, enabled, apps }
+      })
+    if (merged.audio.per_app_tracks.length === 0) {
+      merged.audio.per_app_tracks = defaultPerAppTracks()
+    }
+  }
+
+  const rawCustomGames: unknown = merged.games.custom_games
+  merged.games.custom_games = Array.isArray(rawCustomGames)
+    ? rawCustomGames
+        .filter((g): g is Record<string, unknown> => Boolean(g && typeof g === 'object'))
+        .map(g => ({
+          name: typeof g.name === 'string' ? g.name.trim() : '',
+          executable: typeof g.executable === 'string' ? g.executable.trim() : '',
+        }))
+        .filter(g => g.executable.length > 0)
+        .map(g => ({
+          name: g.name || g.executable.replace(/\.exe$/i, ''),
+          executable: g.executable,
+        }))
+    : []
+
+  const rawIgnoredExecutables: unknown = merged.games.ignored_executables
+  merged.games.ignored_executables = Array.isArray(rawIgnoredExecutables)
+    ? Array.from(
+        new Set(
+          rawIgnoredExecutables
+            .filter((e): e is string => typeof e === 'string')
+            .map(e => e.trim())
+            .filter(Boolean)
+        )
+      )
+    : []
 
   if (!Number.isFinite(merged.editor.skip_seconds) || merged.editor.skip_seconds < 1) {
     merged.editor.skip_seconds = defaultSettings.editor.skip_seconds
@@ -1865,8 +1986,15 @@ const ensureSafeClipVideoPath = (clipId: string): string =>
 const ensureSafeClipThumbnailPath = (clipId: string): string =>
   ensureSafeClipScopedPath(thumbnailsPath, clipId, '.jpg')
 
-const ensureSafeClipAudioCachePath = (clipId: string, trackNumber: 1 | 2): string =>
-  ensureSafeClipScopedPath(join(thumbnailsPath, 'audio'), clipId, `_track${trackNumber}.m4a`)
+const ensureSafeClipAudioCachePath = (clipId: string, trackNumber: number): string => {
+  if (!Number.isInteger(trackNumber) || trackNumber < 1 || trackNumber > 6) {
+    throw new Error(`Invalid audio track number: ${trackNumber}`)
+  }
+  return ensureSafeClipScopedPath(join(thumbnailsPath, 'audio'), clipId, `_track${trackNumber}.m4a`)
+}
+
+const getAllClipAudioCachePaths = (clipId: string): string[] =>
+  [1, 2, 3, 4, 5, 6].map(track => ensureSafeClipAudioCachePath(clipId, track))
 
 const canonicalizeGameTag = (rawGameTag: string, aliasMap: Map<string, string>): string => {
   const trimmed = rawGameTag.trim()
@@ -2027,6 +2155,7 @@ ipcMain.handle('settings:save', async (_, settings: unknown) => {
       buffer_seconds: value.buffer_seconds,
       video: value.video,
       audio: value.audio,
+      games: value.games,
       hotkey: value.hotkey,
       launcher: value.launcher,
       first_run_completed: value.ui.first_run_completed,
@@ -2145,6 +2274,32 @@ ipcMain.handle('audio:getDevices', async (_, type: 'output' | 'input') => {
   } catch (error) {
     console.error('Failed to get audio devices:', error)
     return []
+  }
+})
+
+ipcMain.handle('audio:getApps', async () => {
+  const empty = {
+    loopbackSupported: false,
+    runningApps: [],
+    installedApps: [],
+    catalogApps: [],
+    installedGames: [],
+  }
+  try {
+    const { backendPath } = getBackendPaths()
+    if (!existsSync(backendPath)) {
+      console.warn('Backend executable not found for audio apps discovery')
+      return empty
+    }
+    const { stdout } = await execFileAsync(backendPath, ['--list-audio-apps'], {
+      encoding: 'utf8',
+      timeout: 10000,
+      windowsHide: true,
+    })
+    return JSON.parse(stdout)
+  } catch (error) {
+    console.error('Failed to discover audio apps:', error)
+    return empty
   }
 })
 
@@ -2350,8 +2505,7 @@ ipcMain.handle('clips:delete', async (_, clipId: string) => {
       [
         ensureSafeClipMetadataPath(clipId),
         ensureSafeClipThumbnailPath(clipId),
-        ensureSafeClipAudioCachePath(clipId, 1),
-        ensureSafeClipAudioCachePath(clipId, 2),
+        ...getAllClipAudioCachePaths(clipId),
       ].map(removeFileWithRetry)
     )
     cleanup.forEach(result => {
@@ -2445,6 +2599,17 @@ ipcMain.handle('dialog:openFolder', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ['openDirectory'],
     title: 'Select Clips Folder',
+  })
+  return result
+})
+
+// Show executable picker dialog (for adding custom apps or games)
+ipcMain.handle('dialog:openExecutable', async () => {
+  if (!mainWindow) return { canceled: true, filePaths: [] }
+  const result = await dialog.showOpenDialog(mainWindow, {
+    properties: ['openFile'],
+    title: 'Select Application (.exe)',
+    filters: [{ name: 'Windows Applications', extensions: ['exe'] }],
   })
   return result
 })
@@ -4029,6 +4194,7 @@ ipcMain.handle('export:showPreview', async (_, filePath: string) => {
 
 type ExtractAudioTracksOptions = {
   forceReextract?: boolean
+  trackIndices?: number[]
 }
 
 const waitForStableFileSize = async (
@@ -4052,7 +4218,13 @@ const waitForStableFileSize = async (
 }
 
 // Track extraction jobs so deletion waits for FFmpeg to close its input.
-type ExtractedAudio = { track1?: string; track2?: string; error?: string }
+type ExtractedAudio = {
+  track1?: string
+  track2?: string
+  tracks?: Record<number, string>
+  trackCount?: number
+  error?: string
+}
 const activeAudioExtractions = new Map<string, Promise<ExtractedAudio>>()
 const audioExtractionControllers = new Map<string, AbortController>()
 let audioExtractionQueue: Promise<unknown> = Promise.resolve()
@@ -4065,6 +4237,11 @@ async function extractAudioTracks(
   try {
     signal.throwIfAborted()
     const forceReextract = options?.forceReextract === true
+    const requestedIndices = Array.isArray(options?.trackIndices)
+      ? Array.from(
+          new Set(options.trackIndices.filter(n => Number.isInteger(n) && n >= 1 && n <= 6))
+        ).sort((a, b) => a - b)
+      : null
 
     if (typeof videoPath !== 'string' || !videoPath.trim()) {
       throw new Error('Invalid video path provided for audio extraction.')
@@ -4113,10 +4290,7 @@ async function extractAudioTracks(
       await mkdir(audioCachePath, { recursive: true })
     }
 
-    const track1Path = ensureSafeClipAudioCachePath(clipId, 1)
-    const track2Path = ensureSafeClipAudioCachePath(clipId, 2)
-
-    const results: { track1?: string; track2?: string; error?: string } = {}
+    const results: ExtractedAudio = { tracks: {} }
     // Chromium can retain the old media response after a damaged cache is rebuilt
     // or a clip is trimmed. Address the actual cache revision, including on reopen.
     const trackUrl = async (track: number, filePath: string): Promise<string> => {
@@ -4131,22 +4305,27 @@ async function extractAudioTracks(
     }
 
     if (forceReextract) {
-      await Promise.all([deleteIfExists(track1Path), deleteIfExists(track2Path)])
+      const pathsToClear = requestedIndices
+        ? requestedIndices.map(track => ensureSafeClipAudioCachePath(clipId, track))
+        : getAllClipAudioCachePaths(clipId)
+      await Promise.all(pathsToClear.map(deleteIfExists))
     }
 
-    // Check if already cached
-    const track1Exists = !forceReextract && existsSync(track1Path)
-    const track2Exists = !forceReextract && existsSync(track2Path)
-
-    if (track1Exists) {
-      results.track1 = await trackUrl(1, track1Path)
-    }
-    if (track2Exists) {
-      results.track2 = await trackUrl(2, track2Path)
-    }
-
-    if (track1Exists && track2Exists) {
-      return results
+    // Fast path: if specific tracks were requested and all of them are already cached on disk,
+    // return immediately without spawning ffprobe.
+    if (requestedIndices && !forceReextract) {
+      const allCached = requestedIndices.every(track =>
+        existsSync(ensureSafeClipAudioCachePath(clipId, track))
+      )
+      if (allCached) {
+        for (const track of requestedIndices) {
+          const url = await trackUrl(track, ensureSafeClipAudioCachePath(clipId, track))
+          results.tracks![track] = url
+          if (track === 1) results.track1 = url
+          if (track === 2) results.track2 = url
+        }
+        return results
+      }
     }
 
     await waitForStableFileSize(canonicalVideoPath)
@@ -4160,7 +4339,13 @@ async function extractAudioTracks(
     })
 
     const audioStreams = metadata.streams.filter(s => s.codec_type === 'audio')
+    const maxTracks = Math.min(audioStreams.length, 6)
+    results.trackCount = maxTracks
     signal.throwIfAborted()
+
+    const targetTracks = requestedIndices
+      ? requestedIndices.filter(track => track >= 1 && track <= maxTracks)
+      : Array.from({ length: maxTracks }, (_, idx) => idx + 1)
 
     const extractTrack = async (streamIndex: number, outputPath: string): Promise<void> => {
       signal.throwIfAborted()
@@ -4200,14 +4385,15 @@ async function extractAudioTracks(
       }
     }
 
-    if (!track1Exists && audioStreams.length >= 1) {
-      await extractTrack(0, track1Path)
-      results.track1 = await trackUrl(1, track1Path)
-    }
-
-    if (!track2Exists && audioStreams.length >= 2) {
-      await extractTrack(1, track2Path)
-      results.track2 = await trackUrl(2, track2Path)
+    for (const track of targetTracks) {
+      const cachePath = ensureSafeClipAudioCachePath(clipId, track)
+      if (forceReextract || !existsSync(cachePath)) {
+        await extractTrack(track - 1, cachePath)
+      }
+      const url = await trackUrl(track, cachePath)
+      results.tracks![track] = url
+      if (track === 1) results.track1 = url
+      if (track === 2) results.track2 = url
     }
 
     return results
@@ -4221,8 +4407,17 @@ ipcMain.handle(
   'audio:extractTracks',
   (_, clipId: string, videoPath: string, options?: ExtractAudioTracksOptions) => {
     if (deletingClips.has(clipId)) return { error: 'Clip is being deleted.' }
+    const hasSpecificIndices =
+      Array.isArray(options?.trackIndices) && options.trackIndices.length > 0
     const existing = activeAudioExtractions.get(clipId)
-    if (existing && !audioExtractionControllers.get(clipId)?.signal.aborted) return existing
+    if (
+      !hasSpecificIndices &&
+      !options?.forceReextract &&
+      existing &&
+      !audioExtractionControllers.get(clipId)?.signal.aborted
+    ) {
+      return existing
+    }
     const controller = new AbortController()
     const job = audioExtractionQueue
       .catch(() => {})
@@ -4243,7 +4438,7 @@ ipcMain.handle('audio:cancelExtraction', (_, clipId: string) => {
   audioExtractionControllers.get(clipId)?.abort()
 })
 
-// Export clip with trim and audio track selection
+// Export clip with trim and audio track selection (supports 1..6 tracks)
 ipcMain.handle(
   'editor:exportClip',
   async (
@@ -4257,6 +4452,7 @@ ipcMain.handle(
       audioTrack2: boolean
       audioTrack1Volume?: number
       audioTrack2Volume?: number
+      audioTracks?: Array<{ index: number; enabled: boolean; volume: number }>
       targetSizeMB?: number | 'original'
       exportCodec?: 'h264' | 'av1'
       exportFps?: number
@@ -4273,6 +4469,7 @@ ipcMain.handle(
         audioTrack2,
         audioTrack1Volume,
         audioTrack2Volume,
+        audioTracks,
         targetSizeMB = 'original',
         exportCodec = 'av1',
         exportFps,
@@ -4285,6 +4482,41 @@ ipcMain.handle(
       if (!Number.isFinite(trimStart) || !Number.isFinite(trimEnd) || duration <= 0) {
         throw new Error(`Invalid export range: ${trimStart} - ${trimEnd}`)
       }
+
+      // Probe actual audio stream count so we never map out-of-range streams.
+      const probedStreamCount = await new Promise<number>(resolveProbe => {
+        ffmpeg.ffprobe(clipPath, (err, data) => {
+          if (err || !data?.streams) {
+            resolveProbe(6)
+            return
+          }
+          resolveProbe(data.streams.filter(s => s.codec_type === 'audio').length)
+        })
+      })
+
+      const requestedAudioTracks: Array<{ streamIndex: number; volume: number }> =
+        Array.isArray(audioTracks) && audioTracks.length > 0
+          ? audioTracks
+              .filter(
+                t =>
+                  t.enabled &&
+                  Number.isInteger(t.index) &&
+                  t.index >= 1 &&
+                  t.index <= probedStreamCount
+              )
+              .map(t => ({
+                streamIndex: t.index - 1,
+                volume: Number.isFinite(t.volume) ? Math.max(0, Math.min(2, t.volume)) : 1.0,
+              }))
+              .filter(t => t.volume > 0)
+          : [
+              ...(audioTrack1 && probedStreamCount >= 1 && vol1 > 0
+                ? [{ streamIndex: 0, volume: Math.max(0, Math.min(2, vol1)) }]
+                : []),
+              ...(audioTrack2 && probedStreamCount >= 2 && vol2 > 0
+                ? [{ streamIndex: 1, volume: Math.max(0, Math.min(2, vol2)) }]
+                : []),
+            ]
 
       // Create exported-clips directory if it doesn't exist
       const exportedClipsPath = join(getClipsPath(), 'exported-clips')
@@ -4303,7 +4535,7 @@ ipcMain.handle(
       if (typeof targetSizeMB === 'number' && targetSizeMB > 0 && duration > 0) {
         targetSizeBytes = Math.floor(targetSizeMB * 1024 * 1024)
         const totalBitrate = Math.floor((targetSizeBytes * 8 * 0.88) / duration / 1000)
-        const hasAudio = audioTrack1 || audioTrack2
+        const hasAudio = requestedAudioTracks.length > 0
         audioBitrate = !hasAudio ? 0 : totalBitrate >= 900 ? 128 : totalBitrate >= 500 ? 96 : 64
         videoBitrate = Math.max(totalBitrate - audioBitrate, 100)
         useTargetSize = true
@@ -4350,7 +4582,7 @@ ipcMain.handle(
           }
 
           const hasVideoFilters = videoFilters.length > 0
-          const needsDualAudioMix = audioTrack1 && audioTrack2
+          const needsMultiAudioMix = requestedAudioTracks.length >= 2
 
           // Configure video encoding
           if (useTargetSize && requestedVideoBitrate) {
@@ -4424,12 +4656,17 @@ ipcMain.handle(
             command.videoCodec('copy')
           }
 
-          // Map audio tracks — use filter_complex when mixing both tracks,
-          // and merge video filters into it to avoid -vf + -filter_complex conflict
-          if (needsDualAudioMix) {
+          // Map audio tracks — use filter_complex when mixing 2..6 tracks,
+          // and merge video filters into it to avoid -vf + -filter_complex conflict.
+          // Gentle alimiter prevents digital clipping when summing multiple tracks.
+          if (needsMultiAudioMix) {
             const videoChain = hasVideoFilters ? `[0:v:0]${videoFilters.join(',')}[vout];` : ''
             const videoMap = hasVideoFilters ? '[vout]' : '0:v:0'
-            const audioChain = `[0:a:0]volume=${vol1}[a0];[0:a:1]volume=${vol2}[a1];[a0][a1]amix=inputs=2:duration=longest:normalize=0[aout]`
+            const trackChains = requestedAudioTracks.map(
+              (t, idx) => `[0:a:${t.streamIndex}]volume=${t.volume}[a${idx}]`
+            )
+            const mixInputs = requestedAudioTracks.map((_, idx) => `[a${idx}]`).join('')
+            const audioChain = `${trackChains.join(';')};${mixInputs}amix=inputs=${requestedAudioTracks.length}:duration=longest:normalize=0,alimiter=limit=0.95:attack=5:release=50[aout]`
             command.outputOptions([
               '-filter_complex',
               `${videoChain}${audioChain}`,
@@ -4450,26 +4687,33 @@ ipcMain.handle(
               command.outputOptions(['-vf', videoFilters.join(',')])
             }
 
-            if (audioTrack1) {
-              if (vol1 < 1.0) {
-                command.outputOptions(['-map 0:v:0', '-map 0:a:0', '-filter:a:0', `volume=${vol1}`])
+            if (requestedAudioTracks.length === 1) {
+              const single = requestedAudioTracks[0]
+              const needsVolumeFilter = Math.abs(single.volume - 1.0) > 0.001
+              if (needsVolumeFilter) {
+                command.outputOptions([
+                  '-map 0:v:0',
+                  `-map 0:a:${single.streamIndex}`,
+                  '-filter:a:0',
+                  `volume=${single.volume}`,
+                ])
               } else {
-                command.outputOptions(['-map 0:v:0', '-map 0:a:0'])
+                command.outputOptions(['-map 0:v:0', `-map 0:a:${single.streamIndex}`])
               }
-            } else if (audioTrack2) {
-              if (vol2 < 1.0) {
-                command.outputOptions(['-map 0:v:0', '-map 0:a:1', '-filter:a:0', `volume=${vol2}`])
+              if (useTargetSize || needsVolumeFilter) {
+                command.outputOptions([
+                  '-c:a',
+                  'aac',
+                  '-b:a',
+                  `${audioBitrate || 128}k`,
+                  '-ac',
+                  '2',
+                ])
               } else {
-                command.outputOptions(['-map 0:v:0', '-map 0:a:1'])
+                command.outputOptions(['-c:a', 'copy'])
               }
             } else {
               command.noAudio()
-            }
-
-            if ((audioTrack1 || audioTrack2) && (useTargetSize || vol1 < 1.0 || vol2 < 1.0)) {
-              command.outputOptions(['-c:a', 'aac', '-b:a', `${audioBitrate || 128}k`, '-ac', '2'])
-            } else if (audioTrack1 || audioTrack2) {
-              command.outputOptions(['-c:a', 'copy'])
             }
           }
 
@@ -4665,16 +4909,15 @@ ipcMain.handle(
         console.error(`[Main] Failed to remove backup: ${backupPath}`)
       }
 
-      // Step 6: Delete cached thumbnail and audio tracks so they regenerate
+      // Step 6: Delete cached thumbnail and all audio tracks (1..6) so they regenerate
       try {
         const thumbPath = ensureSafeClipThumbnailPath(clipId)
         if (existsSync(thumbPath)) {
           await fsUnlinkAsync(thumbPath)
         }
-        const track1Path = ensureSafeClipAudioCachePath(clipId, 1)
-        const track2Path = ensureSafeClipAudioCachePath(clipId, 2)
-        if (existsSync(track1Path)) await fsUnlinkAsync(track1Path)
-        if (existsSync(track2Path)) await fsUnlinkAsync(track2Path)
+        for (const trackPath of getAllClipAudioCachePaths(clipId)) {
+          if (existsSync(trackPath)) await fsUnlinkAsync(trackPath)
+        }
       } catch (cacheErr) {
         console.error(`[Main] Failed to clean cached files for ${clipId}:`, cacheErr)
       }

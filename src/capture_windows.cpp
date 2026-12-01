@@ -1,8 +1,10 @@
 #include "capture_windows.h"
+#include "game_catalog.h"
 #include "game_detector.h"
 #include <windows.h>
 #include <dwmapi.h>
 #include <algorithm>
+#include <unordered_set>
 
 namespace clipvault {
 namespace {
@@ -61,6 +63,7 @@ BOOL CALLBACK collect_window(HWND window, LPARAM context)
     CaptureWindow item;
     item.title = utf8(title.c_str());
     item.executable = utf8(executable);
+    item.full_path = utf8(path);
     item.minimized = IsIconic(window) != 0;
     item.handle = reinterpret_cast<uintptr_t>(window);
     item.process_id = process_id;
@@ -90,24 +93,28 @@ std::vector<CaptureWindow> list_capture_windows()
 CaptureWindow select_game_capture_window(const std::vector<CaptureWindow>& windows,
     const CaptureWindow& current, uintptr_t foreground)
 {
+    // Gather active audio session PIDs once for Layer 4 fullscreen+audio heuristic.
+    std::unordered_set<DWORD> active_audio_pids;
+    for (const auto& sess : enumerate_audio_sessions()) {
+        if (sess.active) active_audio_pids.insert(sess.pid);
+    }
+
+    auto& catalog = GameCatalog::instance();
     CaptureWindow retained;
     CaptureWindow candidate;
     for (auto window : windows) {
-        // These database entries are launchers, not the rendered game.
-        if (_stricmp(window.executable.c_str(), "LeagueClient.exe") == 0 ||
-            _stricmp(window.executable.c_str(), "VALORANT.exe") == 0) continue;
-        // javaw is shared by unrelated apps. Minecraft identifies its own window.
-        if (_stricmp(window.executable.c_str(), "javaw.exe") == 0 &&
-            window.title.find("Minecraft") == std::string::npos &&
-            window.window_class != "LWJGL" && window.window_class != "GLFW30") continue;
-        for (const auto& game : GameDatabase::instance().games()) {
-            const bool match = std::any_of(game.process_names.begin(), game.process_names.end(),
-                [&](const std::string& executable) {
-                    return _stricmp(executable.c_str(), window.executable.c_str()) == 0;
-                });
-            if (match) { window.game = game.name; break; }
-        }
+        HWND hwnd = reinterpret_cast<HWND>(window.handle);
+        const bool is_fs = hwnd ? GameDetector::is_window_fullscreen(hwnd) : false;
+        const bool has_audio = active_audio_pids.count(window.process_id) > 0;
+        window.game = catalog.identify_game(
+            window.executable,
+            window.full_path,
+            window.title,
+            window.window_class,
+            is_fs,
+            has_audio);
         if (window.game.empty()) continue;
+
         const bool same = window.handle == current.handle && window.process_id == current.process_id;
         if (same) retained = window;
         // Ignore splash screens and tiny auxiliary windows; retain a minimized game.

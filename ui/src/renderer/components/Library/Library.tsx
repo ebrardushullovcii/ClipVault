@@ -1139,6 +1139,33 @@ export const Library: React.FC<LibraryProps> = ({
         .slice(0, 15)
       const exportFilename = `${baseFilename}_export_${timestamp}.mp4`
 
+      const savedTracks = clip.metadata?.audio?.tracks
+      const bulkAudioTracks =
+        Array.isArray(savedTracks) && savedTracks.length > 2
+          ? (() => {
+              const hasPerAppAudio = savedTracks.some(
+                t => (t.role === 'game' || t.role === 'custom') && t.hasAudio !== false
+              )
+              const mode =
+                clip.metadata?.audio?.mode === 'system-backup' || !hasPerAppAudio
+                  ? 'system-backup'
+                  : 'per-app'
+              return savedTracks.map(t => {
+                const modeAllows =
+                  t.role === 'microphone'
+                    ? true
+                    : t.role === 'system-backup'
+                      ? mode === 'system-backup'
+                      : mode === 'per-app' && t.hasAudio !== false
+                return {
+                  index: t.index,
+                  enabled: modeAllows && t.enabled && !t.muted,
+                  volume: t.muted ? 0 : (t.volume ?? 1),
+                }
+              })
+            })()
+          : undefined
+
       try {
         const result = await window.electronAPI.editor.exportClip({
           clipPath: clip.path,
@@ -1149,6 +1176,7 @@ export const Library: React.FC<LibraryProps> = ({
           audioTrack2,
           audioTrack1Volume: resolveAudioVolume(clip.metadata?.audio?.track1),
           audioTrack2Volume: resolveAudioVolume(clip.metadata?.audio?.track2),
+          audioTracks: bulkAudioTracks,
           targetSizeMB: bulkTargetSizeMB,
           exportCodec: bulkExportCodec,
           exportFps: bulkExportFps !== 'original' ? bulkExportFps : undefined,

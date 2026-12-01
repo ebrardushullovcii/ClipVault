@@ -38,7 +38,9 @@ export const Gameplay: React.FC<{
   zoom?: [number, number]
   len?: number
   blur?: number
-}> = ({ src, trimBefore, shrink, fadeIn, fadeOut, zoom = [1.04, 1.0], len = 150, blur = 0 }) => {
+  muted?: boolean
+  volume?: number | ((f: number) => number)
+}> = ({ src, trimBefore, shrink, fadeIn, fadeOut, zoom = [1.04, 1.0], len = 150, blur = 0, muted = true, volume = 1 }) => {
   const frame = useCurrentFrame()
   let x = 0
   let y = 0
@@ -61,7 +63,8 @@ export const Gameplay: React.FC<{
       <OffthreadVideo
         src={staticFile(`media/${src}`)}
         trimBefore={trimBefore}
-        muted
+        muted={muted}
+        volume={volume}
         style={{ width: '100%', height: '100%', objectFit: 'cover', transform: `scale(${s})`, filter: blur ? `blur(${blur}px) brightness(0.55)` : undefined }}
       />
       {!shrink && (

@@ -35,4 +35,4 @@ export const union = (...rs: Rect[]): Rect => {
   return { x, y, w: x2 - x, h: y2 - y }
 }
 
-export const SAVED_PATH = 'C:\\Users\\Player\\Videos\\ClipVault\\2026-09-28_23-30-00_VALORANT.mp4'
+export const SAVED_PATH = 'C:\\Users\\Player\\Videos\\ClipVault\\2026-11-30_22-38-22_VALORANT.mp4'

@@ -42,10 +42,10 @@ export const LIBRARY = [
   { src: 'VALORANT__2024-09-09__19-37-53', game: 'VALORANT', ago: 403.9 },
   { src: 'League-of-Legends__2025-01-24__01-35-53', game: 'League of Legends', ago: 427.2 },
 ]
-// Saved live during capture (the F9 moment); its round win at 0:47 is the trim demo.
-export const LIVE = { src: 'VALORANT__2024-09-29__18-45-45', game: 'VALORANT', ago: 0 }
+// Saved live during capture (the hotkey moment); its 5K Sheriff Ace (1:41–1:58) is the trim demo.
+export const LIVE = { src: '2026-11-30_22-38-22', game: 'VALORANT', ago: 0 }
 
-const NOW = new Date('2026-09-28T23:30:00')
+const NOW = new Date('2026-11-30T22:38:22')
 
 function clipName(entry) {
   const d = new Date(NOW.getTime() - entry.ago * 3600e3 + (entry.ago ? (entry.ago * 7919) % 1800 : 0) * 1000)

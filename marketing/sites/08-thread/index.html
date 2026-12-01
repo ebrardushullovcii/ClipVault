@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ClipVault · Clutch now. Clip later.</title>
-<meta name="description" content="ClipVault is a free, open-source game clipping app for Windows 10 and 11. It keeps a rolling buffer while you play; press your hotkey to save the last 2 minutes as an MP4, then trim it and export it small enough to post.">
+<meta name="description" content="ClipVault is a free, open-source game clipping app for Windows 10 and 11. It keeps a rolling buffer with up to 6 separate per-app audio tracks; press your hotkey to save the last 2 minutes as an MP4, then trim, mute individual apps, and export small enough to post.">
 <meta name="theme-color" content="#16181d">
 <!--OG-->
 <link rel="icon" type="image/png" href="../assets/brand/favicon-64.png">
@@ -46,7 +46,7 @@
    <div class="rail-in">
     <a class="brand" href="#clips">
       <img class="wordmark" src="../assets/brand/wordmark-dark.svg" width="132" height="41" alt="ClipVault">
-      <span class="ver">v1.8.1</span>
+      <span class="ver">v2.0.0</span>
     </a>
     <p class="rail-label" id="rail-label">Channels</p>
     <nav class="chan-list" aria-labelledby="rail-label" data-nav>
@@ -60,7 +60,7 @@
       <a class="chan" href="#download"><span class="hash" aria-hidden="true">#</span>download</a>
     </nav>
     <div class="rail-cta">
-      <p class="rail-cta-title">ClipVault 1.8.1</p>
+      <p class="rail-cta-title">ClipVault 2.0.0</p>
       <p class="rail-cta-meta">Windows 10/11 · free · open source</p>
       <a class="btn primary block" href="https://github.com/ebrardushullovcii/ClipVault/releases/latest"><svg class="ic"><use href="#i-dl"/></svg>Download</a>
       <a class="rail-src" href="https://github.com/ebrardushullovcii/ClipVault"><svg class="ic"><use href="#i-code"/></svg>Source code on GitHub</a>
@@ -101,11 +101,11 @@
         <div class="pinned">
           <p class="pinned-label"><svg class="ic"><use href="#i-pin"/></svg>Pinned message</p>
           <h1 id="hero-title">Clutch now. <span class="h1-accent">Clip later.</span></h1>
-          <p class="pinned-text">ClipVault keeps the last 2 minutes of your game in a rolling buffer. Press your hotkey after something happens and it's saved as an MP4, ready to trim, mute and export small enough to post. Free and open source, for Windows.</p>
+          <p class="pinned-text">ClipVault keeps the last 2 minutes of your game in a rolling buffer, with up to 6 separate per-app audio tracks. Press your hotkey after something happens and it's saved as an MP4, ready to trim, mute your mic, music, or Discord, and export small enough to post. Free and open source, for Windows.</p>
           <div class="pinned-actions">
             <a class="btn primary lg" href="https://github.com/ebrardushullovcii/ClipVault/releases/latest"><svg class="ic"><use href="#i-dl"/></svg>Download for Windows</a>
             <a class="btn ghost lg" href="https://github.com/ebrardushullovcii/ClipVault"><svg class="ic"><use href="#i-code"/></svg>Source on GitHub</a>
-            <p class="pinned-meta">Windows 10/11 · free · open source · v1.8.1</p>
+            <p class="pinned-meta">Windows 10/11 · free · open source · v2.0.0</p>
           </div>
           <figure class="att att-video pinned-video">
             <div class="video-stage">
@@ -190,12 +190,12 @@
       </section>
 
       <!-- ============ #how-it-works ============ -->
-      <section id="how-it-works" class="chan-section" data-channel="how-it-works" data-topic="the buffer, the hotkey and the two audio tracks" aria-labelledby="h-how">
+      <section id="how-it-works" class="chan-section" data-channel="how-it-works" data-topic="the buffer, the hotkey and separate audio tracks" aria-labelledby="h-how">
         <div class="chan-start reveal">
           <span class="chan-glyph" aria-hidden="true">#</span>
           <div>
             <h2 id="h-how"><span class="hash" aria-hidden="true">#</span>how-it-works</h2>
-            <p>The buffer, the hotkey and the two audio tracks.</p>
+            <p>The buffer, the hotkey and up to 6 separate audio tracks.</p>
           </div>
         </div>
 
@@ -224,7 +224,7 @@
         <div class="msg acct cont reveal">
           <span class="gutter" aria-hidden="true"></span>
           <div class="body">
-            <p>Game audio and your microphone are recorded on separate tracks, so you can turn your mic off or down later without touching the game sound.</p>
+            <p>Record in classic 2-track mode (system audio + mic) or switch on Per-App Tracks to separate your game, voice chat, music, browser and microphone onto up to 6 tracks — with full system audio recorded in the background as a muted safety backup.</p>
           </div>
         </div>
       </section>
@@ -243,7 +243,7 @@
           <img class="av" src="../assets/brand/favicon-64.png" width="40" height="40" alt="">
           <div class="body">
             <p class="head"><span class="name">ClipVault</span></p>
-            <p>New clips show up at the top of the library as soon as they're saved. Supported games are detected and tagged, and the file name includes the date, time and game.</p>
+            <p>New clips show up at the top of the library as soon as they're saved. Games are detected locally across Steam, Epic, Riot, GOG, Battle.net, Xbox and standalone Unity/Unreal titles — even if you alt-tab out before saving — and the file name includes the date, time and game.</p>
             <figure class="att">
               <a href="../assets/shots/03-library-new-clip-1600.webp" data-lightbox data-name="Library">
                 <img src="../assets/shots/03-library-new-clip-960.webp" srcset="../assets/shots/03-library-new-clip-960.webp 960w, ../assets/shots/03-library-new-clip-1600.webp 1600w" sizes="(max-width: 879px) calc(100vw - 72px), (min-width: 1680px) 800px, 680px" width="1600" height="1000" loading="lazy" decoding="async" alt="ClipVault library grid with the new VALORANT clip at the top, followed by TEKKEN 8, League of Legends and older VALORANT clips, each with a game tag.">
@@ -277,7 +277,7 @@
           <img class="av" src="../assets/brand/favicon-64.png" width="40" height="40" alt="">
           <div class="body">
             <p class="head"><span class="name">ClipVault</span></p>
-            <p>Open a clip to trim it, switch your mic track off, and export it at the size you need.</p>
+            <p>Open a clip to trim it, mute your mic, music or Discord track, and export it at the size you need.</p>
             <figure class="att att-video">
               <video autoplay muted loop controls playsinline preload="none" poster="../assets/video/trim-export-wide.jpg" width="1280" height="720" aria-label="The editor: adding a tag, dragging the trim handles to the 5K Ace, turning the microphone track off, choosing Up to 10 MB and exporting.">
                 <source src="../assets/video/trim-export-wide.mp4" type="video/mp4">
@@ -288,7 +288,7 @@
               <h3>Editing and export</h3>
               <dl class="fields">
                 <div><dt>Trim</dt><dd>Drag the handles. Playback stays inside the trim.</dd></div>
-                <div><dt>Audio</dt><dd>Turn the game or mic track off, or change its volume.</dd></div>
+                <div><dt>Audio</dt><dd>Mute or adjust your game, voice chat, music, browser or mic track independently. Silent tracks hide automatically, with full system audio kept as a muted backup.</dd></div>
                 <div><dt>Size</dt><dd>Up to 10 MB for Discord, 50 MB, 100 MB, or the original file.</dd></div>
                 <div><dt>Codec</dt><dd>H.264 plays everywhere. AV1 gives better quality per MB on NVIDIA RTX 40-series and newer.</dd></div>
                 <div><dt>After export</dt><dd>Drag the file out of the export window, copy its path or open its folder.</dd></div>
@@ -350,6 +350,8 @@
                 <div><dt>Record</dt><dd>Your monitor by default. Game-only and monitor-plus-games modes are experimental. You can also pick an app window.</dd></div>
                 <div><dt>Encoder</dt><dd>NVENC on NVIDIA GPUs, x264 on the CPU otherwise. Auto picks for you.</dd></div>
                 <div><dt>Video</dt><dd>H.264 or AV1, 30 to 144 fps, five quality presets.</dd></div>
+                <div><dt>Audio</dt><dd>Classic 2-track (system + mic) or Per-App mode (up to 6 tracks via Windows WASAPI process loopback). Scan your PC, pick from 90+ popular apps, or add any custom .exe.</dd></div>
+                <div><dt>Games</dt><dd>4-layer local detection (launcher manifests, Windows GameConfigStore, bundled definitions and engine heuristics) with custom Add as Game and Not a Game overrides.</dd></div>
                 <div><dt>Files</dt><dd>Plain MP4s in a folder you choose. No account, nothing uploaded.</dd></div>
               </dl>
             </div>
@@ -370,22 +372,24 @@
         <div class="msg acct reveal">
           <img class="av" src="../assets/brand/favicon-64.png" width="40" height="40" alt="">
           <div class="body">
-            <p class="head"><span class="name">ClipVault</span><time datetime="2026-10-23">Oct 23, 2026</time></p>
+            <p class="head"><span class="name">ClipVault</span><time datetime="2026-12-01">Dec 1, 2026</time></p>
             <div class="embed">
-              <h3>1.8.1</h3>
+              <h3>2.0.0</h3>
               <ul class="checks">
-                <li>Security update: a current, supported Electron with the latest Chromium and Node fixes.</li>
-                <li>Patched versions of the libraries the app is built with.</li>
-                <li>The header line now runs all the way under the window buttons.</li>
+                <li>Per-app multi-track audio (up to 6 tracks): isolate Game (auto-followed), Voice Chat, Music, Browser and Microphone via anti-cheat-safe Windows WASAPI process loopback, with full System Audio kept as a muted backup.</li>
+                <li>App Routing settings &amp; local PC scanner: detect running and installed apps, browse a 90+ premade app library, route apps across tracks, or add any custom .exe.</li>
+                <li>Dynamic per-clip editor mixer that hides silent tracks, labels the game track automatically, and mixes active tracks cleanly on export.</li>
+                <li>Smart 4-layer local game detection (Steam, Epic, Riot, GOG, Battle.net, Xbox, GameConfigStore and Unity/Unreal heuristics) with Alt-Tab locking and rolling clip-window tagging.</li>
               </ul>
             </div>
             <div class="embed">
               <h3>Previous releases</h3>
               <ul class="checks">
+                <li>1.8.4: packaged runtime dependency verification so installers ship a complete, tested bundle.</li>
+                <li>1.8.2: play the clip-saved sound immediately when a save request is accepted.</li>
+                <li>1.8.1: Electron 44 security update and full-width header line under Windows window controls.</li>
                 <li>1.8.0: a refined ClipVault logo across the app, Windows icons, installer, and website.</li>
-                <li>1.7.6: reliable library refreshes and standard Windows window controls in the app header.</li>
                 <li>1.7.4: optional monitor-plus-games capture that follows supported games and returns to your monitor when they close.</li>
-                <li>1.7.3: automatic game capture that follows game launches and keeps the game across alt-tab.</li>
                 <li>1.7.2: AV1 recording and app-window capture, with streamed editor audio.</li>
               </ul>
               <p class="embed-foot"><a href="https://github.com/ebrardushullovcii/ClipVault/blob/master/CHANGELOG.md">Full changelog on GitHub</a></p>
@@ -423,8 +427,12 @@
             <p>As long as the buffer, 2 minutes by default. You can make the buffer longer or shorter, and trim any clip afterwards.</p>
           </div>
           <div class="faq-item">
+            <h3 class="q">Can I mute Spotify or Discord without muting my game?</h3>
+            <p>Yes. Turn on Per-App Tracks in Settings (Windows 10 version 2004 or Windows 11) to isolate your game, voice chat, music, browser and mic onto up to 6 tracks, with full system audio recorded as a muted safety backup.</p>
+          </div>
+          <div class="faq-item">
             <h3 class="q">Will it cause anti-cheat problems?</h3>
-            <p>It doesn't hook into games or inject anything. By default it records your monitor, the same way screen recording does.</p>
+            <p>It doesn't hook into games or inject anything. Video uses standard monitor/window capture, and per-app audio uses Windows' built-in WASAPI process loopback API.</p>
           </div>
           <div class="faq-item">
             <h3 class="q">Does it upload my clips?</h3>
@@ -442,12 +450,12 @@
       </section>
 
       <!-- ============ #download ============ -->
-      <section id="download" class="chan-section" data-channel="download" data-topic="ClipVault 1.8.1 for Windows 10/11" aria-labelledby="h-download">
+      <section id="download" class="chan-section" data-channel="download" data-topic="ClipVault 2.0.0 for Windows 10/11" aria-labelledby="h-download">
         <div class="chan-start reveal">
           <span class="chan-glyph" aria-hidden="true">#</span>
           <div>
             <h2 id="h-download"><span class="hash" aria-hidden="true">#</span>download</h2>
-            <p>ClipVault 1.8.1 for Windows 10 and 11.</p>
+            <p>ClipVault 2.0.0 for Windows 10 and 11.</p>
           </div>
         </div>
 
@@ -459,11 +467,11 @@
               <div class="dl-top">
                 <img src="../assets/brand/icon-256.png" width="56" height="56" alt="" loading="lazy">
                 <div>
-                  <h3>ClipVault 1.8.1</h3>
+                  <h3>ClipVault 2.0.0</h3>
                   <p>Windows 10/11 x64 · free · open source · GPL-2.0-or-later</p>
                 </div>
               </div>
-              <p class="dl-file"><svg class="ic"><use href="#i-box"/></svg><span>ClipVault-Setup-1.8.1.exe</span></p>
+              <p class="dl-file"><svg class="ic"><use href="#i-box"/></svg><span>ClipVault-Setup-2.0.0.exe</span></p>
               <div class="dl-actions">
                 <a class="btn primary lg" href="https://github.com/ebrardushullovcii/ClipVault/releases/latest"><svg class="ic"><use href="#i-dl"/></svg>Download for Windows</a>
                 <a class="btn ghost lg" href="https://github.com/ebrardushullovcii/ClipVault"><svg class="ic"><use href="#i-code"/></svg>Source code</a>
@@ -507,7 +515,7 @@
           <a href="https://github.com/ebrardushullovcii/ClipVault/blob/master/CHANGELOG.md">Changelog</a>
         </nav>
       </div>
-      <p>Free and open source under GPL-2.0-or-later. Version 1.8.1 for Windows 10 and 11.</p>
+      <p>Free and open source under GPL-2.0-or-later. Version 2.0.0 for Windows 10 and 11.</p>
       <p>Gameplay recorded with ClipVault. Game names and footage belong to their respective owners.</p>
       <p>The people in #clips are fictional.</p>
     </footer>
@@ -518,7 +526,7 @@
    <div class="members-in">
     <h2 class="panel-label">Members</h2>
     <ul class="member-list">
-      <li><img class="av sm" src="../assets/brand/favicon-64.png" width="32" height="32" alt=""><span><b class="name">ClipVault</b><small>release 1.8.1</small></span></li>
+      <li><img class="av sm" src="../assets/brand/favicon-64.png" width="32" height="32" alt=""><span><b class="name">ClipVault</b><small>release 2.0.0</small></span></li>
       <li data-u="mira"><span class="av sm" aria-hidden="true">M</span><span><b class="name">mira</b><small>in VALORANT</small></span></li>
       <li data-u="jonah"><span class="av sm" aria-hidden="true">J</span><span><b class="name">jonah</b><small>in VALORANT</small></span></li>
       <li data-u="theo"><span class="av sm" aria-hidden="true">T</span><span><b class="name">theo</b><small>in VALORANT</small></span></li>
@@ -528,7 +536,7 @@
     <ul class="file-list">
       <li><a href="#file-export"><svg class="ic"><use href="#i-film"/></svg><span><span class="nw">2026-11-30_</span><wbr><span class="nw">22-38-22_VALORANT.mp4</span></span></a></li>
       <li><a href="#tour"><svg class="ic"><use href="#i-play"/></svg><span>ClipVault tour</span></a></li>
-      <li><a href="#download-card"><svg class="ic"><use href="#i-box"/></svg><span>ClipVault-Setup-1.8.1.exe</span></a></li>
+      <li><a href="#download-card"><svg class="ic"><use href="#i-box"/></svg><span>ClipVault-Setup-2.0.0.exe</span></a></li>
     </ul>
     <p class="panel-note">The people in #clips are fictional.</p>
    </div>

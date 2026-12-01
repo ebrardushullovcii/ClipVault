@@ -45,10 +45,12 @@ const settings = {
 }
 writeFileSync(settingsPath, JSON.stringify(settings, null, 2))
 
+const launchEnv = { ...process.env, APPDATA: appData, CLIPVAULT_FAKE_GAME: 'Velocity Shift' }
+delete launchEnv.ELECTRON_RUN_AS_NODE
 const app = await electron.launch({
   executablePath: appExe,
   args: [`--user-data-dir=${userData}`],
-  env: { ...process.env, APPDATA: appData, CLIPVAULT_FAKE_GAME: 'Velocity Shift' },
+  env: launchEnv,
   timeout: 60000,
 })
 

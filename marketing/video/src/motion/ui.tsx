@@ -30,22 +30,22 @@ export type ClipData = { id: string; game: string; size: string; date: string; d
 
 // Real clips from the capture library (sizes/dates as shown in the app).
 export const CLIPS: ClipData[] = [
-  { id: '2026-09-28_23-30-00_VALORANT', game: 'VALORANT', size: '215.34 MB', date: 'Sep 28, 2026, 11:30 PM', duration: '2:02' },
-  { id: '2026-09-28_02-41-39_TEKKEN_8', game: 'TEKKEN 8', size: '779.86 MB', date: 'Sep 28, 2026, 2:41 AM', duration: '2:59', tags: ['combo'], fav: true },
-  { id: '2026-09-27_21-41-34_League_of_Legends', game: 'League of Legends', size: '397.6 MB', date: 'Sep 27, 2026, 9:41 PM', duration: '2:58', tags: ['teamfight'] },
-  { id: '2026-09-27_03-47-16_VALORANT', game: 'VALORANT', size: '253.53 MB', date: 'Sep 27, 2026, 3:47 AM', duration: '2:58' },
-  { id: '2026-09-27_00-53-13_TEKKEN_8', game: 'TEKKEN 8', size: '557.98 MB', date: 'Sep 27, 2026, 12:53 AM', duration: '1:58', tags: ['ranked'] },
-  { id: '2026-09-26_01-58-50_League_of_Legends', game: 'League of Legends', size: '377.85 MB', date: 'Sep 26, 2026, 1:58 AM', duration: '2:58', tags: ['teamfight'], fav: true },
-  { id: '2026-09-25_22-34-47_Counter-Strike_2', game: 'Counter-Strike 2', size: '279.14 MB', date: 'Sep 25, 2026, 10:34 PM', duration: '2:58', tags: ['funny'] },
-  { id: '2026-09-25_00-58-25_VALORANT', game: 'VALORANT', size: '362.22 MB', date: 'Sep 25, 2026, 12:58 AM', duration: '3:00', tags: ['1v3'], fav: true },
+  { id: '2026-11-30_22-38-22_VALORANT', game: 'VALORANT', size: '95.42 MB', date: 'Nov 30, 2026, 10:38 PM', duration: '1:58', tags: ['ace'], fav: true },
+  { id: '2026-11-30_01-50-01_TEKKEN_8', game: 'TEKKEN 8', size: '779.86 MB', date: 'Nov 30, 2026, 1:50 AM', duration: '2:59', tags: ['combo'], fav: true },
+  { id: '2026-11-29_20-49-56_League_of_Legends', game: 'League of Legends', size: '397.6 MB', date: 'Nov 29, 2026, 8:49 PM', duration: '2:58', tags: ['teamfight'] },
+  { id: '2026-11-29_02-55-38_VALORANT', game: 'VALORANT', size: '253.53 MB', date: 'Nov 29, 2026, 2:55 AM', duration: '2:58' },
+  { id: '2026-11-29_00-01-35_TEKKEN_8', game: 'TEKKEN 8', size: '557.98 MB', date: 'Nov 29, 2026, 12:01 AM', duration: '1:58', tags: ['ranked'] },
+  { id: '2026-11-28_01-07-12_League_of_Legends', game: 'League of Legends', size: '377.85 MB', date: 'Nov 28, 2026, 1:07 AM', duration: '2:58', tags: ['teamfight'], fav: true },
+  { id: '2026-11-27_21-43-09_Counter-Strike_2', game: 'Counter-Strike 2', size: '279.14 MB', date: 'Nov 27, 2026, 9:43 PM', duration: '2:58', tags: ['funny'] },
+  { id: '2026-11-27_00-06-47_VALORANT', game: 'VALORANT', size: '362.22 MB', date: 'Nov 27, 2026, 12:06 AM', duration: '3:00', tags: ['1v3'], fav: true },
 ]
 export const ALL_THUMBS = [
-  '2026-09-28_23-30-00_VALORANT', '2026-09-28_02-41-39_TEKKEN_8', '2026-09-27_21-41-34_League_of_Legends', '2026-09-27_03-47-16_VALORANT',
-  '2026-09-27_00-53-13_TEKKEN_8', '2026-09-26_01-58-50_League_of_Legends', '2026-09-25_22-34-47_Counter-Strike_2', '2026-09-25_00-58-25_VALORANT',
-  '2026-09-24_20-46-21_League_of_Legends', '2026-09-24_14-19-50_VALORANT', '2026-09-24_02-36-26_TEKKEN_8', '2026-09-23_03-10-51_Teamfight_Tactics',
-  '2026-09-22_04-09-16_VALORANT', '2026-09-21_03-47-15_League_of_Legends', '2026-09-19_22-58-47_TEKKEN_8', '2026-09-19_03-45-15_VALORANT',
-  '2026-09-18_04-36-29_League_of_Legends', '2026-09-17_03-12-03_VALORANT', '2026-09-16_00-21-12_League_of_Legends', '2026-09-15_06-10-06_TEKKEN_8',
-  '2026-09-14_03-27-39_VALORANT', '2026-09-13_03-06-51_League_of_Legends', '2026-09-12_04-04-04_VALORANT', '2026-09-11_04-31-16_League_of_Legends',
+  '2026-11-30_22-38-22_VALORANT', '2026-11-30_01-50-01_TEKKEN_8', '2026-11-29_20-49-56_League_of_Legends', '2026-11-29_02-55-38_VALORANT',
+  '2026-11-29_00-01-35_TEKKEN_8', '2026-11-28_01-07-12_League_of_Legends', '2026-11-27_21-43-09_Counter-Strike_2', '2026-11-27_00-06-47_VALORANT',
+  '2026-11-26_19-54-43_League_of_Legends', '2026-11-26_13-28-12_VALORANT', '2026-11-26_01-44-48_TEKKEN_8', '2026-11-25_02-19-13_Teamfight_Tactics',
+  '2026-11-24_03-17-38_VALORANT', '2026-11-23_02-55-37_League_of_Legends', '2026-11-21_22-07-09_TEKKEN_8', '2026-11-21_02-53-37_VALORANT',
+  '2026-11-20_03-44-51_League_of_Legends', '2026-11-19_02-20-25_VALORANT', '2026-11-17_23-29-34_League_of_Legends', '2026-11-17_05-18-28_TEKKEN_8',
+  '2026-11-16_02-36-01_VALORANT', '2026-11-15_02-15-13_League_of_Legends', '2026-11-14_03-12-26_VALORANT', '2026-11-13_03-39-38_League_of_Legends',
 ]
 export const thumb = (id: string) => staticFile(`thumbs/${id}.jpg`)
 
@@ -272,7 +272,7 @@ export const ExportButton: React.FC<{ w: number; state: 0 | 1 | 2; press?: numbe
 }
 
 // Windows "Clip Saved" notification from the backend.
-export const Toast: React.FC<{ w: number; path?: string }> = ({ w, path = 'C:\\Users\\Player\\Videos\\ClipVault\\2026-09-28_23-30-00_VALORANT.mp4' }) => {
+export const Toast: React.FC<{ w: number; path?: string }> = ({ w, path = 'C:\\Users\\Player\\Videos\\ClipVault\\2026-11-30_22-38-22_VALORANT.mp4' }) => {
   const s = w / 520
   return (
     <div

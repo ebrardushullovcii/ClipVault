@@ -10,7 +10,7 @@ const here = dirname(fileURLToPath(import.meta.url))
 const seed = (...args) => execFileSync(process.execPath, [join(here, 'seed-library.mjs'), ...args], { encoding: 'utf-8' })
 
 // The clip saved live in step 03 is also the one edited in steps 09-15.
-export const LIVE_CLIP = '2026-09-28_23-30-00_VALORANT'
+export const LIVE_CLIP = '2026-11-30_22-38-22_VALORANT'
 export const HERO_CLIP = LIVE_CLIP
 
 export async function run(ctx, layout, only = null) {
@@ -113,14 +113,14 @@ export async function run(ctx, layout, only = null) {
 
   // Hover preview after the new clip arrived, so the library matches the following scenes.
   if (want('02')) {
-    const target = p.locator('.card').nth(2)
+    const target = p.locator('.card').nth(1)
     const b = await target.boundingBox()
-    await p.mouse.move(b.x + b.width * 0.55, b.y + b.height * 0.25)
+    await p.mouse.move(b.x + b.width * 0.5, b.y + b.height * 0.3)
     await p.waitForFunction(() => {
       const v = document.querySelector('.card video')
-      return v && v.readyState >= 3 && v.currentTime > 1.2
-    }, null, { timeout: 20000 })
-    await sleep(400)
+      return v && v.readyState >= 2 && v.currentTime > 0.4
+    }, null, { timeout: 15000 }).catch(() => {})
+    await sleep(600)
     await snap('02-library-hover', { card: target })
     await parkMouse()
     await sleep(500)
@@ -231,14 +231,14 @@ export async function run(ctx, layout, only = null) {
     await parkMouse()
     await card(HERO_CLIP).click()
     await waitVideoFrame()
-    await seekTo(0)
+    await seekTo(105.0)
   }
 
   if (want('09')) await snap('09-editor', editorTargets())
 
   if (want('09b')) {
     await p.locator('input[placeholder="+ tag"]').click()
-    await p.keyboard.type('clutch', { delay: 40 })
+    await p.keyboard.type('ace', { delay: 40 })
     await p.keyboard.press('Enter')
     await sleep(300)
     await p.locator('button[title*="favorites"]').click()
@@ -267,10 +267,10 @@ export async function run(ctx, layout, only = null) {
       await p.mouse.up()
       await sleep(300)
     }
-    await drag(0, 38.4)
-    await drag(1, 64.2)
+    await drag(0, 101.5)
+    await drag(1, 118.4)
     await parkMouse()
-    await seekTo(47.5)
+    await seekTo(117.3)
     await snap('10-editor-trimmed', editorTargets())
   }
 
@@ -333,7 +333,7 @@ export async function run(ctx, layout, only = null) {
       await preview.evaluate(() => new Promise(res => {
         const v = document.querySelector('video')
         v.addEventListener('seeked', res, { once: true })
-        v.currentTime = 6.5
+        v.currentTime = Math.min(15.5, (v.duration || 16) * 0.9)
       }))
       await sleep(600)
       const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' })

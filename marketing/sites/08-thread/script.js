@@ -104,6 +104,44 @@
   }
   reduce.addEventListener?.('change', e => { if (e.matches) autoVideos.forEach(stopAutoplay) })
 
+  /* ---------- video audio: one-click hero sound + mute other videos when one unmutes ---------- */
+  const allVideos = [...document.querySelectorAll('video')]
+  const soundBtn = document.querySelector('[data-sound-btn]')
+  const heroVideo = document.querySelector('.hero-video')
+
+  function muteOthers(active) {
+    for (const v of allVideos) {
+      if (v !== active && !v.muted) v.muted = true
+    }
+  }
+
+  for (const v of allVideos) {
+    v.addEventListener('volumechange', () => {
+      if (!v.muted && v.volume > 0) {
+        muteOthers(v)
+        if (v === heroVideo && soundBtn) soundBtn.hidden = true
+      } else if (v === heroVideo && soundBtn && v.muted) {
+        soundBtn.hidden = false
+      }
+    })
+    v.addEventListener('play', () => {
+      if (!v.muted && v.volume > 0) muteOthers(v)
+    })
+  }
+
+  if (soundBtn && heroVideo) {
+    soundBtn.addEventListener('click', () => {
+      muteOthers(heroVideo)
+      heroVideo.muted = false
+      heroVideo.volume = 1
+      heroVideo.currentTime = 0
+      heroVideo.loop = false
+      heroVideo.removeAttribute('autoplay')
+      soundBtn.hidden = true
+      heroVideo.play().catch(() => {})
+    })
+  }
+
   /* ---------- screenshot lightbox (links open the full image without JS) ---------- */
   const dialog = document.querySelector('.lightbox')
   if (dialog && typeof dialog.showModal === 'function') {

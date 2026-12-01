@@ -4,16 +4,57 @@ import { AppScene } from '../components/AppScene'
 import { Backdrop, Caption, KeyCap, SaveToast } from '../components/Parts'
 import { FloatingShot } from '../components/Floating'
 import { LAYOUTS, Layout, center, pad, rect, thumbOf, union } from '../data'
+import { AudioBed, AudioCue, VARIANT_META, VariantId } from '../audio/AudioTrack'
+import { SquadChatStack, StatusBadge, SubtitlePill, TactileBg } from '../motion/tactile'
+import { M } from '../motion/kit'
 
 const FIT = 0.8
 const OFFY = 52
 const CAP_X = 269
 const clamp = { extrapolateLeft: 'clamp', extrapolateRight: 'clamp' } as const
 
-// Feature clip: open the new clip, tag, trim, mute the mic, export for Discord.
+const TRIM_SFX: AudioCue[] = [
+  { from: 76, src: 'sfx/ui-click.wav', vol: 0.7 },
+  { from: 100, src: 'sfx/ui-click.wav', vol: 0.75 },
+  { from: 266, src: 'sfx/mute-off.wav', vol: 0.95 },
+  { from: 340, src: 'sfx/ui-click.wav', vol: 0.7 },
+  { from: 368, src: 'sfx/ui-click.wav', vol: 0.75 },
+  { from: 396, src: 'sfx/ui-click.wav', vol: 0.8 },
+  { from: 432, src: 'sfx/export-done.wav', vol: 0.9 },
+]
+
+const TRIM_VO_V2: AudioCue[] = [
+  { from: 12, src: 'vo/trim-v2-01.mp3', dur: 98 },   // 0.4s -> 3.6s
+  { from: 136, src: 'vo/trim-v2-02.mp3', dur: 65 },  // 4.5s -> 6.7s
+  { from: 256, src: 'vo/trim-v2-03.mp3', dur: 65 },  // 8.5s -> 10.7s
+  { from: 344, src: 'vo/trim-v2-04.mp3', dur: 105 }, // 11.5s -> 15.0s
+]
+
+const TRIM_VO_V5: AudioCue[] = [
+  { from: 16, src: 'vo/trim-v5-01.mp3', dur: 20 },
+  { from: 142, src: 'vo/trim-v5-02.mp3', dur: 28 },
+  { from: 262, src: 'vo/trim-v5-03.mp3', dur: 26 },
+  { from: 356, src: 'vo/trim-v5-04.mp3', dur: 86 },
+]
+
+const TRIM_SUBS_V2 = [
+  { from: 12, to: 118, text: '“Tag it as an ace. Star it as a favorite.”' },
+  { from: 136, to: 224, text: '“Drag the handles to keep just the 5K.”', accent: M.teal },
+  { from: 256, to: 332, text: '“Flip your mic track off — keep the headshots.”', accent: M.violet },
+  { from: 344, to: 472, text: '“Pick 10 MB, hit export, drag it straight into Discord.”', accent: M.teal },
+]
+
+const TRIM_SUBS_V3 = [
+  { from: 14, to: 220, text: '♪  Trim out the fluff, keep the play you want  ♪', accent: M.teal },
+  { from: 245, to: 380, text: '♪  Mute your screaming mic, keep the game sound crisp  ♪', accent: M.violet },
+  { from: 385, to: 500, text: '♪  Under ten megs flat, drop it right in the chat  ♪', accent: M.teal },
+]
+
+// Feature clip: open the Sheriff Ace clip, tag, trim, mute the mic, export for Discord.
 export const TRIM_FRAMES = 510
-export const TrimExport: React.FC<{ layout: Layout; posterFrame?: number }> = ({ layout }) => {
+export const TrimExport: React.FC<{ layout: Layout; variant?: VariantId; posterFrame?: number }> = ({ layout, variant = 'v1-beat' }) => {
   const frame = useCurrentFrame()
+  const meta = VARIANT_META[variant]
   const L = LAYOUTS[layout]
   const R = (shot: string, key: string) => rect(layout, shot, key)
   const P = (shot: string, key: string) => center(R(shot, key))
@@ -28,9 +69,28 @@ export const TrimExport: React.FC<{ layout: Layout; posterFrame?: number }> = ({
   const size = R('14-export-complete', 'size') as unknown as { width: number; height: number }
   const fadeIn = interpolate(frame, [0, 14], [0, 1], clamp)
 
+  const musicFile = variant === 'v3-vocal' ? 'flow-v3-vocal.mp3' : meta.music
+  const musicStart = variant === 'v3-vocal' ? 56 : meta.musicStartSec
+  const voCues = variant === 'v2-narrated' ? TRIM_VO_V2 : variant === 'v5-hype' ? TRIM_VO_V5 : []
+  const sfxCues =
+    variant === 'v4-tactile'
+      ? [...TRIM_SFX, { from: 280, src: 'sfx/chat-pop.wav', vol: 0.72 }, { from: 455, src: 'sfx/chat-pop.wav', vol: 0.72 }]
+      : TRIM_SFX
+
   return (
     <AbsoluteFill>
-      <Backdrop />
+      <AudioBed
+        music={musicFile}
+        startSec={musicStart}
+        baseVol={meta.musicVol}
+        duckVol={meta.duckVol}
+        voCues={voCues}
+        sfxCues={sfxCues}
+        fadeInFrames={10}
+        fadeOutFrames={18}
+        sfxGain={meta.sfxVol}
+      />
+      {variant === 'v4-tactile' || variant === 'v5-hype' ? <TactileBg tint={variant === 'v5-hype' ? 'pure' : 'slate'} /> : <Backdrop />}
       <AppScene
         layout={layout}
         fit={FIT}
@@ -69,17 +129,38 @@ export const TrimExport: React.FC<{ layout: Layout; posterFrame?: number }> = ({
           { at: 340, ...P('11-editor-audio', 'sizeMenu'), dur: 26, click: true },
           { at: 368, ...P('12-editor-size-menu', 'option10'), dur: 20, click: true },
           { at: 396, ...P('11-editor-audio', 'exportButton'), dur: 22, click: true },
-          { at: 470, ...P('11-editor-audio', 'exportButton'), dur: 1, hide: true },
+          { at: 430, x: P('11-editor-audio', 'exportButton').x + 120, y: P('11-editor-audio', 'exportButton').y + 90, dur: 16, hide: true },
         ]}
         spots={[{ from: 278, to: 330, rect: pad(audio, 14), radius: 12 }]}
-        videos={[{ from: 180, to: 252, rect: video, src: 'game-won.mp4', trimBefore: 150 }]}
+        videos={[{ from: 174, to: 254, rect: video, src: 'ace-kills1to4.mp4', trimBefore: 18 }]}
       />
       <FloatingShot layout={layout} name="14-export-complete" from={452} to={510} width={size.width} height={size.height} scale={0.95} y={560} />
 
-      <Caption from={4} to={132} title="Tag the clip." sub="Add tags and favorites from the editor." x={CAP_X} pos="bottom" />
-      <Caption from={136} to={258} title="Trim to the moment." sub="Drag the handles. Playback stays inside the trim." x={CAP_X} />
+      <Caption from={4} to={132} title="Tag the ace." sub="Add tags and favorites straight from the editor." x={CAP_X} pos="bottom" />
+      <Caption from={136} to={258} title="Trim to the 5K." sub="Drag the handles. Playback stays inside the trim." x={CAP_X} />
       <Caption from={262} to={334} title="Mute the mic, keep the game." sub="Game and mic audio are separate tracks." x={CAP_X} pos="bottom" />
       <Caption from={338} to={510} title="Export under 10 MB for Discord." sub="Or 50 MB, 100 MB, or the original file." x={CAP_X} />
+
+      {variant === 'v4-tactile' && (
+        <div style={{ position: 'absolute', left: 52, bottom: 52 }}>
+          <SquadChatStack
+            w={410}
+            messages={[
+              { user: 'theo', color: '#c084fc', text: 'mute your mic before sending pls', time: '10:39 PM', at: 276 },
+              { user: 'mira', color: M.teal, text: 'already done · 9.4 MB', time: '10:39 PM', badge: '≤10 MB', at: 454 },
+            ]}
+          />
+        </div>
+      )}
+
+      {variant === 'v5-hype' && (
+        <div style={{ position: 'absolute', right: 48, top: 38 }}>
+          <StatusBadge text="AV1 / H.264 · SEPARATE TRACKS" at={8} dot={M.teal} />
+        </div>
+      )}
+
+      {variant === 'v2-narrated' && <SubtitlePill cues={TRIM_SUBS_V2} bottom={28} />}
+      {variant === 'v3-vocal' && <SubtitlePill cues={TRIM_SUBS_V3} bottom={28} />}
     </AbsoluteFill>
   )
 }

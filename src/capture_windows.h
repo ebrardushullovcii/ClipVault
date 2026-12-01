@@ -10,6 +10,7 @@ struct CaptureWindow {
     std::string id;
     std::string title;
     std::string executable;
+    std::string full_path;
     bool minimized = false;
     uintptr_t handle = 0;
     unsigned long process_id = 0;

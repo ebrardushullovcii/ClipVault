@@ -13,10 +13,12 @@ import {
 } from 'lucide-react'
 import type {
   AppSettings,
+  AudioAppsDiscoveryResult,
   AudioDeviceInfo,
   MonitorInfo,
   CaptureWindowInfo,
 } from '../../types/electron'
+import { PerAppAudioSection } from './PerAppAudioSection'
 import {
   getQualityPresetId,
   qualityPresetIds,
@@ -255,13 +257,18 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
   const [windowsError, setWindowsError] = useState<string | null>(null)
   const [audioOutputDevices, setAudioOutputDevices] = useState<AudioDeviceInfo[]>([])
   const [audioInputDevices, setAudioInputDevices] = useState<AudioDeviceInfo[]>([])
+  const [audioAppsDiscovery, setAudioAppsDiscovery] = useState<AudioAppsDiscoveryResult | null>(
+    null
+  )
+  const [audioAppsLoading, setAudioAppsLoading] = useState(false)
 
-  // Load settings, monitors and audio devices on mount
+  // Load settings, monitors, audio devices, and local app/game catalog on mount
   useEffect(() => {
     loadSettings()
     loadMonitors()
     loadAudioDevices()
     void loadCaptureWindows()
+    void loadAudioApps()
   }, [])
 
   const cloneSettings = (value: AppSettings): AppSettings =>
@@ -308,6 +315,19 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
       setAudioInputDevices(inputs)
     } catch (err) {
       console.error('Error loading audio devices:', err)
+    }
+  }
+
+  const loadAudioApps = async () => {
+    if (!window.electronAPI?.getAudioApps) return
+    setAudioAppsLoading(true)
+    try {
+      const result = await window.electronAPI.getAudioApps()
+      setAudioAppsDiscovery(result)
+    } catch (err) {
+      console.error('Error discovering audio apps:', err)
+    } finally {
+      setAudioAppsLoading(false)
     }
   }
 
@@ -401,6 +421,16 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
     })
   }, [])
 
+  const updateGamesSetting = useCallback((nextGames: NonNullable<AppSettings['games']>) => {
+    setSettings(prev => {
+      if (!prev) return null
+      return {
+        ...prev,
+        games: nextGames,
+      }
+    })
+  }, [])
+
   const updateExportSetting = useCallback(
     (key: keyof NonNullable<AppSettings['export']>, value: unknown) => {
       setSettings(prev => {
@@ -454,8 +484,14 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
   // Calculate estimated file size
   const estimatedSize = useMemo(() => {
     if (!settings) return { typical: '0 MB', range: '0 MB' }
+    const enabledPerAppCount =
+      settings.audio.capture_mode === 'per_app'
+        ? (settings.audio.per_app_tracks ?? []).filter(t => t.enabled).length
+        : 0
     const audioTrackCount =
-      Number(settings.audio.system_audio_enabled) + Number(settings.audio.microphone_enabled)
+      Number(settings.audio.system_audio_enabled || settings.audio.capture_mode === 'per_app') +
+      Number(settings.audio.microphone_enabled) +
+      enabledPerAppCount
     return calculateEstimatedSize(
       settings.buffer_seconds,
       settings.video.width,
@@ -1112,48 +1148,71 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
             </div>
 
             <div className="space-y-4">
+              <PerAppAudioSection
+                settings={settings}
+                discovery={audioAppsDiscovery}
+                discoveryLoading={audioAppsLoading}
+                onRefreshDiscovery={() => void loadAudioApps()}
+                onUpdateAudio={updateAudioSetting}
+                onUpdateGames={updateGamesSetting}
+              />
+
               <div className="flex items-center justify-between rounded-lg border border-border bg-background-tertiary p-4">
                 <div>
-                  <div className="font-medium text-text-primary">System Audio</div>
-                  <div className="text-sm text-text-muted">Record desktop/game audio</div>
+                  <div className="font-medium text-text-primary">
+                    {settings.audio.capture_mode === 'per_app'
+                      ? 'System Audio (Backup · Track 1)'
+                      : 'System Audio'}
+                  </div>
+                  <div className="text-sm text-text-muted">
+                    {settings.audio.capture_mode === 'per_app'
+                      ? 'Always recorded in the background as a muted-by-default safety backup'
+                      : 'Record desktop/game audio'}
+                  </div>
                 </div>
                 <label className="relative inline-flex cursor-pointer items-center">
                   <input
                     type="checkbox"
-                    checked={settings.audio.system_audio_enabled}
+                    checked={
+                      settings.audio.capture_mode === 'per_app'
+                        ? true
+                        : settings.audio.system_audio_enabled
+                    }
+                    disabled={settings.audio.capture_mode === 'per_app'}
                     onChange={e => updateAudioSetting('system_audio_enabled', e.target.checked)}
                     className="peer sr-only"
                   />
-                  <div className="relative h-6 w-11 rounded-full bg-background-primary after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px] peer-focus:outline-none" />
+                  <div className="relative h-6 w-11 rounded-full bg-background-primary after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px] peer-focus:outline-none peer-disabled:opacity-60" />
                 </label>
               </div>
 
-              {settings.audio.system_audio_enabled && audioOutputDevices.length > 0 && (
-                <div>
-                  <label className="mb-2 block text-sm font-medium text-text-secondary">
-                    System Audio Device
-                  </label>
-                  <select
-                    value={settings.audio.system_audio_device_id || 'default'}
-                    onChange={e => updateAudioSetting('system_audio_device_id', e.target.value)}
-                    className="w-full rounded-lg border border-border bg-background-tertiary px-4 py-2 text-sm text-text-primary focus:border-accent-primary focus:outline-none"
-                  >
-                    <option value="default">Default Device (follows system setting)</option>
-                    {audioOutputDevices.map(device => (
-                      <option key={device.id} value={device.id}>
-                        {device.name}
-                        {device.is_default ? ' (Current Default)' : ''}
-                      </option>
-                    ))}
-                  </select>
-                  <p className="mt-1 text-xs text-text-muted">
-                    {settings.audio.system_audio_device_id === 'default' ||
-                    !settings.audio.system_audio_device_id
-                      ? 'Will automatically switch when you change your Windows default device'
-                      : 'Using a specific device - will not follow system changes'}
-                  </p>
-                </div>
-              )}
+              {(settings.audio.system_audio_enabled || settings.audio.capture_mode === 'per_app') &&
+                audioOutputDevices.length > 0 && (
+                  <div>
+                    <label className="mb-2 block text-sm font-medium text-text-secondary">
+                      System Audio Device
+                    </label>
+                    <select
+                      value={settings.audio.system_audio_device_id || 'default'}
+                      onChange={e => updateAudioSetting('system_audio_device_id', e.target.value)}
+                      className="w-full rounded-lg border border-border bg-background-tertiary px-4 py-2 text-sm text-text-primary focus:border-accent-primary focus:outline-none"
+                    >
+                      <option value="default">Default Device (follows system setting)</option>
+                      {audioOutputDevices.map(device => (
+                        <option key={device.id} value={device.id}>
+                          {device.name}
+                          {device.is_default ? ' (Current Default)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="mt-1 text-xs text-text-muted">
+                      {settings.audio.system_audio_device_id === 'default' ||
+                      !settings.audio.system_audio_device_id
+                        ? 'Will automatically switch when you change your Windows default device'
+                        : 'Using a specific device - will not follow system changes'}
+                    </p>
+                  </div>
+                )}
 
               <div className="flex items-center justify-between rounded-lg border border-border bg-background-tertiary p-4">
                 <div>

@@ -9,6 +9,8 @@
 #include "replay.h"
 #include "hotkey.h"
 #include "audio_devices.h"
+#include "app_audio.h"
+#include "game_catalog.h"
 #include "game_detector.h"
 
 #include <windows.h>
@@ -66,25 +68,35 @@ static void stop_game_window_events(HWINEVENTHOOK minimize_hook)
 
 static std::string detect_capture_game()
 {
-    const auto& video = clipvault::ConfigManager::instance().video();
-    if (video.capture_target == "game" || video.capture_target == "hybrid")
-        return clipvault::CaptureManager::instance().game_window().game;
-    if (video.capture_target != "window") {
-        return clipvault::GameDetector::instance().detect_game_from_foreground();
-    }
-    const size_t separator = video.capture_window.rfind(':');
-    if (separator == std::string::npos) return {};
-    std::string executable = video.capture_window.substr(separator + 1);
-    for (const auto& escape : {std::make_pair(std::string("#3A"), std::string(":")),
-                               std::make_pair(std::string("#22"), std::string("#"))}) {
-        size_t position = 0;
-        while ((position = executable.find(escape.first, position)) != std::string::npos) {
-            executable.replace(position, escape.first.size(), escape.second);
-            position += escape.second.size();
+    const auto& cfg = clipvault::ConfigManager::instance();
+    const auto& video = cfg.video();
+    if (video.capture_target == "window") {
+        const size_t separator = video.capture_window.rfind(':');
+        if (separator == std::string::npos) return {};
+        std::string executable = video.capture_window.substr(separator + 1);
+        for (const auto& escape : {std::make_pair(std::string("#3A"), std::string(":")),
+                                   std::make_pair(std::string("#22"), std::string("#"))}) {
+            size_t position = 0;
+            while ((position = executable.find(escape.first, position)) != std::string::npos) {
+                executable.replace(position, escape.first.size(), escape.second);
+                position += escape.second.size();
+            }
         }
+        const std::string identified = clipvault::GameCatalog::instance().identify_game(executable, "");
+        if (!identified.empty()) return identified;
+        const auto game = clipvault::GameDatabase::instance().find_game_by_process(executable);
+        return game ? game->name : "";
     }
-    const auto game = clipvault::GameDatabase::instance().find_game_by_process(executable);
-    return game ? game->name : "";
+
+    // Use the rolling clip-window timeline across monitor, hybrid, and game modes
+    // so Alt-Tabbing to Discord or closing the game right before F9 still tags the right game.
+    std::string dominant = clipvault::GameDetector::instance().dominant_game_in_window(cfg.buffer_seconds());
+    if (!dominant.empty()) return dominant;
+    if (video.capture_target == "game" || video.capture_target == "hybrid") {
+        const auto& active_game = clipvault::CaptureManager::instance().game_window().game;
+        if (!active_game.empty()) return active_game;
+    }
+    return clipvault::GameDetector::instance().detect_game_from_foreground();
 }
 
 static void CALLBACK check_capture_state(HWND, UINT, UINT_PTR, DWORD)
@@ -98,6 +110,7 @@ static void CALLBACK check_capture_state(HWND, UINT, UINT_PTR, DWORD)
     const auto& mode = clipvault::ConfigManager::instance().video().capture_target;
     const ULONGLONG now = GetTickCount64();
     static ULONGLONG next_game_check = 0;
+    static ULONGLONG next_timeline_poll = 0;
     static ULONGLONG next_start_attempt = 0;
     static bool changing_target = false;
     if ((mode == "game" || mode == "hybrid") && now >= next_game_check) {
@@ -120,6 +133,21 @@ static void CALLBACK check_capture_state(HWND, UINT, UINT_PTR, DWORD)
                 std::cout << "[CAPTURE_GAME]" << capture.game_window().game << std::endl;
             }
         }
+    }
+
+    // 1 Hz rolling game timeline + per-app audio route sync (also triggered immediately on new audio sessions).
+    auto& app_audio = clipvault::AppAudioManager::instance();
+    const bool audio_session_dirty = app_audio.consume_session_dirty();
+    if (now >= next_timeline_poll) {
+        next_timeline_poll = now + 1000;
+        clipvault::GameDetector::instance().poll_active_game(
+            capture.game_window(),
+            clipvault::ConfigManager::instance().buffer_seconds());
+        if (app_audio.is_active()) {
+            app_audio.sync_routes();
+        }
+    } else if (audio_session_dirty && app_audio.is_active()) {
+        app_audio.sync_routes();
     }
     bool ready = capture.has_video() && !changing_target;
     if ((mode == "game" || mode == "hybrid") && ready && replay.is_stopped() && now >= next_start_attempt) {
@@ -343,8 +371,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         return 0;
     }
 
-    // Handle --list-audio-devices flag (used by UI to enumerate devices)
     std::string cmdLineStr(lpCmdLine);
+
+    // Handle --list-audio-apps flag (used by UI Settings app picker)
+    if (cmdLineStr.find("--list-audio-apps") != std::string::npos) {
+        std::cout << clipvault::build_list_audio_apps_json() << std::endl;
+        return 0;
+    }
+
+    // Handle --list-audio-devices flag (used by UI to enumerate devices)
     if (cmdLineStr.find("--list-audio-devices") != std::string::npos) {
         auto output_devices = clipvault::get_output_devices();
         auto input_devices = clipvault::get_input_devices();
@@ -430,6 +465,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     // Create output directory
     create_directory_recursive(clipvault::ConfigManager::instance().output_path());
 
+    // Initialize game detector (loads game database + local launcher manifests + GameConfigStore)
+    // before capture so per-app audio routing and game window selection have the full catalog ready.
+    auto& game_detector = clipvault::GameDetector::instance();
+    if (!game_detector.initialize()) {
+        LOG_WARNING("Failed to initialize game detector - game detection will be limited");
+    } else {
+        LOG_INFO("Game detector initialized successfully");
+    }
+
     // Initialize OBS
     auto& obs = clipvault::OBSCore::instance();
     if (!obs.initialize(exe_dir)) {
@@ -482,14 +526,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         obs.shutdown();
         clipvault::Logger::instance().shutdown();
         return 1;
-    }
-    
-    // Initialize game detector (loads game database)
-    auto& game_detector = clipvault::GameDetector::instance();
-    if (!game_detector.initialize()) {
-        LOG_WARNING("Failed to initialize game detector - game detection will be limited");
-    } else {
-        LOG_INFO("Game detector initialized successfully");
     }
 
     // Start the replay buffer

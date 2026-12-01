@@ -1,18 +1,52 @@
 #include "game_detector.h"
+#include "game_catalog.h"
 
 #include <windows.h>
 #include <psapi.h>
 #include <tlhelp32.h>
-#include <fstream>
 #include <algorithm>
 #include <cctype>
+#include <fstream>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "json.hpp"
-
 #include "config.h"
 #include "logger.h"
 
 namespace clipvault {
+
+namespace {
+
+bool is_process_still_alive(DWORD pid)
+{
+    if (pid == 0) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (h) {
+        DWORD code = 0;
+        const bool alive = GetExitCodeProcess(h, &code) && code == STILL_ACTIVE;
+        CloseHandle(h);
+        return alive;
+    }
+    // Protected anti-cheat processes may deny OpenProcess; fall back to snapshot lookup.
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32 pe{};
+    pe.dwSize = sizeof(pe);
+    bool found = false;
+    if (Process32First(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == pid) {
+                found = true;
+                break;
+            }
+        } while (Process32Next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+} // namespace
 
 // ============================================================================
 // GameInfo Implementation
@@ -20,15 +54,9 @@ namespace clipvault {
 
 bool GameInfo::matches_process(const std::string& process_name) const
 {
-    std::string lower_process = process_name;
-    std::transform(lower_process.begin(), lower_process.end(), lower_process.begin(), ::tolower);
-    
+    const std::string lower_process = to_lower_ascii(process_name);
     for (const auto& pattern : process_names) {
-        std::string lower_pattern = pattern;
-        std::transform(lower_pattern.begin(), lower_pattern.end(), lower_pattern.begin(), ::tolower);
-        
-        // Check for exact match or if process name contains the pattern
-        if (lower_process == lower_pattern || lower_process.find(lower_pattern) != std::string::npos) {
+        if (lower_process == to_lower_ascii(pattern)) {
             return true;
         }
     }
@@ -51,12 +79,21 @@ bool GameDatabase::load(const std::string& filepath)
     version_.clear();
     games_.clear();
 
-    LOG_INFO("[GAME_DB] ==========================================");
     LOG_INFO("[GAME_DB] Loading game database from: " + filepath);
-    LOG_INFO("[GAME_DB] Current working directory check...");
+
+    char exe_buf[MAX_PATH]{};
+    std::string exe_dir;
+    if (GetModuleFileNameA(nullptr, exe_buf, MAX_PATH) > 0) {
+        std::string exe_path(exe_buf);
+        const size_t slash = exe_path.find_last_of("\\/");
+        if (slash != std::string::npos) {
+            exe_dir = exe_path.substr(0, slash);
+        }
+    }
 
     std::vector<std::string> possible_paths = {
         filepath,
+        exe_dir.empty() ? "" : (exe_dir + "\\config\\games_database.json"),
         "config/games_database.json",
         "./config/games_database.json",
         "../config/games_database.json",
@@ -70,19 +107,18 @@ bool GameDatabase::load(const std::string& filepath)
     std::string actual_path;
 
     for (const auto& path : possible_paths) {
-        LOG_INFO("[GAME_DB] Trying path: " + path);
+        if (path.empty()) continue;
         file.open(path);
         if (file.is_open()) {
             actual_path = path;
-            LOG_INFO("[GAME_DB] SUCCESS - Found database at: " + path);
+            LOG_INFO("[GAME_DB] Found database at: " + path);
             break;
         }
         file.clear();
     }
 
     if (!file.is_open()) {
-        LOG_ERROR("[GAME_DB] CRITICAL: Failed to open game database file from any path");
-        LOG_ERROR("[GAME_DB] Tried " + std::to_string(possible_paths.size()) + " different paths");
+        LOG_ERROR("[GAME_DB] Failed to open game database file from any path");
         return false;
     }
 
@@ -97,7 +133,6 @@ bool GameDatabase::load(const std::string& filepath)
 
         if (json.contains("version") && json["version"].is_string()) {
             version_ = json["version"];
-            LOG_INFO("[GAME_DB] Database version: " + version_);
         }
 
         if (json.contains("games") && json["games"].is_array()) {
@@ -137,39 +172,17 @@ bool GameDatabase::load(const std::string& filepath)
     }
 
     loaded_ = !games_.empty();
-    LOG_INFO("[GAME_DB] ==========================================");
-    LOG_INFO("[GAME_DB] Parsing complete!");
-    LOG_INFO("[GAME_DB] Total games loaded: " + std::to_string(games_.size()));
-
-    LOG_INFO("[GAME_DB] Sample of loaded games:");
-    int count = 0;
-    for (const auto& game : games_) {
-        if (count < 5) {
-            LOG_INFO("[GAME_DB]   - " + game.name + " (" + std::to_string(game.process_names.size()) + " process names)");
-        }
-        count++;
-    }
-
     LOG_INFO("[GAME_DB] Loaded " + std::to_string(games_.size()) + " games from database");
-    LOG_INFO("[GAME_DB] ==========================================");
-
     return loaded_;
 }
 
 std::optional<GameInfo> GameDatabase::find_game_by_process(const std::string& process_name) const
 {
-    LOG_INFO("[GAME_DB] Looking for game matching process: " + process_name);
-    LOG_INFO("[GAME_DB] Total games to check: " + std::to_string(games_.size()));
-    
     for (const auto& game : games_) {
-        LOG_INFO("[GAME_DB] Checking game: " + game.name);
         if (game.matches_process(process_name)) {
-            LOG_INFO("[GAME_DB] MATCH FOUND: " + game.name);
             return game;
         }
     }
-    
-    LOG_INFO("[GAME_DB] No match found for process: " + process_name);
     return std::nullopt;
 }
 
@@ -188,17 +201,16 @@ bool GameDetector::initialize()
     if (initialized_) {
         return true;
     }
-    
-    LOG_INFO("[GAME_DETECTOR] Initializing game detector...");
-    
-    // Load game database from config directory (relative to working directory)
+
+    LOG_INFO("[GAME_DETECTOR] Initializing smart 4-layer game detector...");
+
     std::string db_path = "config/games_database.json";
-    
     if (!GameDatabase::instance().load(db_path)) {
-        LOG_WARNING("[GAME_DETECTOR] Failed to load game database, detection will be limited");
-        // Don't fail - we can still detect games even without database
+        LOG_WARNING("[GAME_DETECTOR] Failed to load game database; relying on launcher manifests, GameConfigStore, and heuristics");
     }
-    
+
+    GameCatalog::instance().initialize();
+
     initialized_ = true;
     LOG_INFO("[GAME_DETECTOR] Initialization complete");
     return true;
@@ -206,57 +218,188 @@ bool GameDetector::initialize()
 
 std::string GameDetector::detect_game_from_foreground()
 {
-    LOG_INFO("[GAME_DETECTOR] ==========================================");
-    LOG_INFO("[GAME_DETECTOR] Starting game detection from foreground window");
-    LOG_INFO("[GAME_DETECTOR] Database loaded: " + std::string(GameDatabase::instance().is_loaded() ? "YES" : "NO"));
-
     HWND hwnd = get_foreground_window();
     if (!hwnd) {
-        LOG_WARNING("[GAME_DETECTOR] No foreground window found!");
         return "";
     }
 
-    char window_title[256] = {};
-    GetWindowTextA(hwnd, window_title, sizeof(window_title));
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0 || pid == GetCurrentProcessId()) {
+        return "";
+    }
 
-    std::string process_name = get_process_name_from_window(hwnd);
+    const std::string full_path = get_process_full_path_utf8(pid);
+    const std::string process_name = !full_path.empty() ? extract_exe_name(full_path) : get_process_name_from_window(hwnd);
     if (process_name.empty()) {
-        LOG_WARNING("[GAME_DETECTOR] Could not get process name from foreground window");
         return "";
     }
-    
-    LOG_INFO("[GAME_DETECTOR] Foreground process: " + process_name);
-    
-    // Check if database is loaded
-    if (!GameDatabase::instance().is_loaded()) {
-        LOG_WARNING("[GAME_DETECTOR] Game database not loaded!");
-        LOG_INFO("[GAME_DETECTOR] Database has " + std::to_string(GameDatabase::instance().games().size()) + " games");
-    } else {
-        LOG_INFO("[GAME_DETECTOR] Database loaded with " + std::to_string(GameDatabase::instance().games().size()) + " games");
-        
-        // Check if it's a known game
-        auto game = GameDatabase::instance().find_game_by_process(process_name);
-        if (game.has_value()) {
-            LOG_INFO("[GAME_DETECTOR] MATCH FOUND! Game: " + game->name);
-            return game->name;
+
+    char title_buf[256]{};
+    GetWindowTextA(hwnd, title_buf, sizeof(title_buf));
+    char class_buf[256]{};
+    GetClassNameA(hwnd, class_buf, sizeof(class_buf));
+
+    const bool is_fs = is_window_fullscreen(hwnd);
+    bool has_audio = false;
+    if (is_fs) {
+        for (const auto& sess : enumerate_audio_sessions()) {
+            if (sess.pid == pid && sess.active) {
+                has_audio = true;
+                break;
+            }
         }
-        
-        LOG_INFO("[GAME_DETECTOR] Process not found in database, checking fullscreen...");
     }
-    
-    // Check if window is fullscreen - if so, it might be a game not in our database
-    bool is_fullscreen = is_window_fullscreen(hwnd);
-    LOG_INFO("[GAME_DETECTOR] Window is fullscreen: " + std::string(is_fullscreen ? "YES" : "NO"));
-    
-    if (is_fullscreen) {
-        LOG_INFO("[GAME_DETECTOR] Fullscreen window detected (not in database): " + process_name);
-        // Return the process name as the game name (sanitized)
-        return process_name;
+
+    return GameCatalog::instance().identify_game(
+        process_name, full_path, title_buf, class_buf, is_fs, has_audio);
+}
+
+void GameDetector::poll_active_game(const CaptureWindow& captured_game_window, int buffer_seconds)
+{
+    const uint64_t now_ms = GetTickCount64();
+    ActiveGameState previous_locked;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        previous_locked = locked_game_;
     }
-    
-    LOG_INFO("[GAME_DETECTOR] No game detected (process: " + process_name + ")");
-    LOG_INFO("[GAME_DETECTOR] ==========================================");
-    return "";
+
+    ActiveGameState resolved;
+    const HWND fg = GetForegroundWindow();
+    DWORD fg_pid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &fg_pid);
+
+    // 1. If Game/Hybrid capture is currently attached to a game window, prefer it.
+    if (captured_game_window.handle != 0 && !captured_game_window.game.empty() && captured_game_window.process_id != 0) {
+        resolved.name = captured_game_window.game;
+        resolved.executable = captured_game_window.executable;
+        resolved.full_path = captured_game_window.full_path;
+        resolved.pid = captured_game_window.process_id;
+        resolved.foreground = (fg_pid == captured_game_window.process_id);
+    }
+
+    // 2. Check foreground window directly (catches games immediately in Monitor mode or when switching games).
+    if (resolved.pid == 0 && fg && fg_pid != 0 && fg_pid != GetCurrentProcessId()) {
+        const std::string fg_path = get_process_full_path_utf8(fg_pid);
+        const std::string fg_exe = !fg_path.empty() ? extract_exe_name(fg_path) : get_process_name_from_window(fg);
+        if (!fg_exe.empty()) {
+            char title_buf[256]{};
+            GetWindowTextA(fg, title_buf, sizeof(title_buf));
+            char class_buf[256]{};
+            GetClassNameA(fg, class_buf, sizeof(class_buf));
+            const bool is_fs = is_window_fullscreen(fg);
+            bool has_audio = false;
+            if (is_fs) {
+                for (const auto& s : enumerate_audio_sessions()) {
+                    if (s.pid == fg_pid && s.active) { has_audio = true; break; }
+                }
+            }
+            const std::string fg_game = GameCatalog::instance().identify_game(
+                fg_exe, fg_path, title_buf, class_buf, is_fs, has_audio);
+            if (!fg_game.empty()) {
+                resolved.name = fg_game;
+                resolved.executable = fg_exe;
+                resolved.full_path = fg_path;
+                resolved.pid = fg_pid;
+                resolved.foreground = true;
+            }
+        }
+    }
+
+    // 3. Alt-Tab persistence: if foreground is NOT a game (e.g. Discord/Chrome),
+    // keep the lock on the previously running game as long as its process is still alive!
+    if (resolved.pid == 0 && previous_locked.pid != 0) {
+        if (is_process_still_alive(previous_locked.pid) &&
+            !GameCatalog::instance().is_excluded_from_game_detection(previous_locked.executable, previous_locked.full_path)) {
+            resolved = previous_locked;
+            resolved.foreground = (fg_pid == previous_locked.pid);
+        }
+    }
+
+    // 4. Fallback: check all open windows for a running detected game (handles launched/background games).
+    if (resolved.pid == 0) {
+        CaptureWindow current_stub;
+        current_stub.process_id = previous_locked.pid;
+        const CaptureWindow found = find_game_capture_window(current_stub);
+        if (found.handle != 0 && !found.game.empty()) {
+            resolved.name = found.game;
+            resolved.executable = found.executable;
+            resolved.full_path = found.full_path;
+            resolved.pid = found.process_id;
+            resolved.foreground = (fg_pid == found.process_id);
+        }
+    }
+
+    // Update locked game & append to rolling timeline.
+    const uint64_t keep_ms = static_cast<uint64_t>(std::max(buffer_seconds, 10) + 10) * 1000ULL;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (locked_game_.pid != resolved.pid || locked_game_.name != resolved.name) {
+            if (!resolved.name.empty()) {
+                LOG_INFO("[GAME_DETECTOR] Active game locked: " + resolved.name +
+                         " (" + resolved.executable + ", PID=" + std::to_string(resolved.pid) + ")");
+            } else if (!locked_game_.name.empty()) {
+                LOG_INFO("[GAME_DETECTOR] Active game cleared (was: " + locked_game_.name + ")");
+            }
+        }
+        locked_game_ = resolved;
+
+        timeline_.push_back({now_ms, resolved.name, resolved.executable, resolved.pid, resolved.foreground});
+        while (!timeline_.empty() && (now_ms - timeline_.front().tick_ms) > keep_ms) {
+            timeline_.pop_front();
+        }
+    }
+}
+
+ActiveGameState GameDetector::locked_game() const
+{
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return locked_game_;
+}
+
+std::string GameDetector::dominant_game_in_window(int window_seconds) const
+{
+    const uint64_t now_ms = GetTickCount64();
+    const uint64_t window_ms = static_cast<uint64_t>(std::max(window_seconds, 5)) * 1000ULL;
+
+    struct GameScore {
+        uint64_t score = 0;
+        uint64_t last_seen_ms = 0;
+    };
+
+    std::unordered_map<std::string, GameScore> scores;
+    std::string fallback_locked;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        fallback_locked = locked_game_.name;
+        for (const auto& sample : timeline_) {
+            if (sample.game_name.empty()) continue;
+            if (now_ms >= sample.tick_ms && (now_ms - sample.tick_ms) > window_ms) continue;
+            auto& entry = scores[sample.game_name];
+            // Foreground ticks count 2 points, background-locked ticks count 1 point.
+            entry.score += sample.foreground ? 2 : 1;
+            if (sample.tick_ms > entry.last_seen_ms) {
+                entry.last_seen_ms = sample.tick_ms;
+            }
+        }
+    }
+
+    if (scores.empty()) {
+        return fallback_locked;
+    }
+
+    std::string best_game;
+    uint64_t best_score = 0;
+    uint64_t best_last_seen = 0;
+    for (const auto& kv : scores) {
+        if (kv.second.score > best_score ||
+            (kv.second.score == best_score && kv.second.last_seen_ms > best_last_seen)) {
+            best_game = kv.first;
+            best_score = kv.second.score;
+            best_last_seen = kv.second.last_seen_ms;
+        }
+    }
+    return best_game;
 }
 
 std::string GameDetector::get_process_name_from_window(HWND hwnd)
@@ -264,88 +407,57 @@ std::string GameDetector::get_process_name_from_window(HWND hwnd)
     if (!hwnd) {
         return "";
     }
-    
+
     DWORD process_id = 0;
     GetWindowThreadProcessId(hwnd, &process_id);
-    
     if (process_id == 0) {
         return "";
     }
-    
-    HANDLE h_process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, process_id);
-    if (!h_process) {
-        return "";
+
+    const std::string full_path = get_process_full_path_utf8(process_id);
+    if (!full_path.empty()) {
+        return extract_exe_name(full_path);
     }
-    
-    char process_name[MAX_PATH] = {};
-    DWORD size = MAX_PATH;
-    
-    if (QueryFullProcessImageNameA(h_process, 0, process_name, &size)) {
-        CloseHandle(h_process);
-        
-        // Extract just the filename from the full path
-        std::string full_path(process_name);
-        size_t last_slash = full_path.find_last_of("\\/");
-        if (last_slash != std::string::npos) {
-            return full_path.substr(last_slash + 1);
-        }
-        return full_path;
-    }
-    
-    CloseHandle(h_process);
     return "";
 }
 
 bool GameDetector::is_window_fullscreen(HWND hwnd)
 {
-    if (!hwnd) {
+    if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
         return false;
     }
-    
-    // Check if window is visible
-    if (!IsWindowVisible(hwnd)) {
+
+    const LONG style = GetWindowLong(hwnd, GWL_STYLE);
+    const bool has_caption = (style & WS_CAPTION) != 0;
+    const bool is_popup = (style & WS_POPUP) != 0;
+
+    RECT window_rect{};
+    if (!GetWindowRect(hwnd, &window_rect)) {
         return false;
     }
-    
-    // Get window style
-    LONG style = GetWindowLong(hwnd, GWL_STYLE);
-    LONG ex_style = GetWindowLong(hwnd, GWL_EXSTYLE);
-    
-    // Check if it's a fullscreen/borderless window
-    // Fullscreen windows typically have WS_POPUP style and no WS_CAPTION
-    bool has_caption = (style & WS_CAPTION) != 0;
-    bool is_popup = (style & WS_POPUP) != 0;
-    
-    // Get window rect
-    RECT window_rect;
-    GetWindowRect(hwnd, &window_rect);
-    
-    // Get monitor info
+
     HMONITOR h_monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO monitor_info = {};
     monitor_info.cbSize = sizeof(MONITORINFO);
-    
+
     if (GetMonitorInfo(h_monitor, &monitor_info)) {
-        RECT monitor_rect = monitor_info.rcMonitor;
-        
-        // Check if window covers the entire monitor
-        bool covers_monitor = (
-            window_rect.left == monitor_rect.left &&
-            window_rect.top == monitor_rect.top &&
-            window_rect.right == monitor_rect.right &&
-            window_rect.bottom == monitor_rect.bottom
+        const RECT& monitor_rect = monitor_info.rcMonitor;
+        const bool covers_monitor = (
+            window_rect.left <= monitor_rect.left &&
+            window_rect.top <= monitor_rect.top &&
+            window_rect.right >= monitor_rect.right &&
+            window_rect.bottom >= monitor_rect.bottom
         );
-        
+
         if (covers_monitor && !has_caption) {
             return true;
         }
     }
-    
-    // Alternative check: window is maximized and has no border
+
     if (IsZoomed(hwnd) && is_popup && !has_caption) {
         return true;
     }
-    
+
     return false;
 }
 
@@ -359,31 +471,25 @@ bool GameDetector::is_known_game(const std::string& process_name) const
     if (!GameDatabase::instance().is_loaded()) {
         return false;
     }
-    
     return GameDatabase::instance().find_game_by_process(process_name).has_value();
 }
 
 std::string GameDetector::sanitize_for_filename(const std::string& game_name)
 {
     std::string result = game_name;
-    
-    // Replace spaces with underscores
     std::replace(result.begin(), result.end(), ' ', '_');
-    
-    // Remove or replace characters not allowed in filenames
+
     std::string invalid_chars = "<>:\"/\\|?*";
     for (char& c : result) {
         if (invalid_chars.find(c) != std::string::npos) {
             c = '_';
         }
     }
-    // Remove .exe extension if present
     size_t exe_pos = result.find(".exe");
     if (exe_pos != std::string::npos) {
         result.resize(exe_pos);
     }
 
-    // Limit length to 50 characters
     if (result.length() > 50) {
         result.resize(50);
     }

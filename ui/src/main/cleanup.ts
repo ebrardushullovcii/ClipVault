@@ -42,19 +42,14 @@ export async function deleteClipCache(clipId: string, thumbnailsPath: string): P
       if (!thumbDeleted) success = false
     }
 
-    // Delete audio cache files
+    // Delete audio cache files (tracks 1..6)
     const audioCachePath = join(thumbnailsPath, 'audio')
-    const track1Path = join(audioCachePath, `${clipId}_track1.m4a`)
-    const track2Path = join(audioCachePath, `${clipId}_track2.m4a`)
-
-    if (existsSync(track1Path)) {
-      const t1Deleted = await permanentDelete(track1Path)
-      if (!t1Deleted) success = false
-    }
-
-    if (existsSync(track2Path)) {
-      const t2Deleted = await permanentDelete(track2Path)
-      if (!t2Deleted) success = false
+    for (let track = 1; track <= 6; track += 1) {
+      const trackPath = join(audioCachePath, `${clipId}_track${track}.m4a`)
+      if (existsSync(trackPath)) {
+        const deleted = await permanentDelete(trackPath)
+        if (!deleted) success = false
+      }
     }
 
     return success
@@ -110,9 +105,9 @@ export async function cleanupOrphanedCache(
       for (const audioFile of audioFiles) {
         if (!audioFile.endsWith('.m4a')) continue
 
-        // Extract clip ID from filename like "{clipId}_track1.m4a"
+        // Extract clip ID from filename like "{clipId}_track1.m4a" .. "{clipId}_track6.m4a"
         // The clip ID contains multiple underscores, so we need to remove only the last part
-        const clipId = audioFile.replace(/_track[12]\.m4a$/, '')
+        const clipId = audioFile.replace(/_track[1-6]\.m4a$/, '')
         if (!validClipIds.has(clipId)) {
           const audioPath = join(audioCachePath, audioFile)
           const deleted = await permanentDelete(audioPath)

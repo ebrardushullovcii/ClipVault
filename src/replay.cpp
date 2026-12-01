@@ -1,8 +1,10 @@
 #include "replay.h"
+#include "app_audio.h"
 #include "logger.h"
 #include "config.h"
 #include "encoder.h"
 #include "capture.h"
+#include "json.hpp"
 #include <iostream>
 #include "game_detector.h"
 
@@ -16,54 +18,101 @@
 
 namespace clipvault {
 
-static bool apply_game_tag_and_metadata(
+static bool apply_clip_tag_and_metadata(
     const std::string& original_path,
     const std::string& output_dir,
     const std::string& current_game,
+    const std::vector<ClipAudioTrackSnapshot>& audio_tracks,
     std::string& out_final_path)
 {
-    if (current_game.empty()) {
+    const bool has_per_app_tracks = audio_tracks.size() > 2;
+    if (current_game.empty() && !has_per_app_tracks) {
         return false;
     }
 
     try {
         std::filesystem::path fspath(original_path);
-        std::string sanitized_game = GameDetector::sanitize_for_filename(current_game);
-        std::filesystem::path new_path = fspath.parent_path() /
-            (fspath.stem().string() + "_" + sanitized_game + fspath.extension().string());
+        std::filesystem::path final_path = fspath;
 
-        std::filesystem::rename(fspath, new_path);
-        out_final_path = new_path.string();
+        if (!current_game.empty()) {
+            std::string sanitized_game = GameDetector::sanitize_for_filename(current_game);
+            std::filesystem::path new_path = fspath.parent_path() /
+                (fspath.stem().string() + "_" + sanitized_game + fspath.extension().string());
+
+            std::filesystem::rename(fspath, new_path);
+            final_path = new_path;
+        }
+        out_final_path = final_path.string();
 
         std::string metadata_dir = output_dir + "\\clips-metadata";
         std::filesystem::create_directories(metadata_dir);
         std::filesystem::path metadata_path = std::filesystem::path(metadata_dir) /
-            (new_path.stem().string() + ".json");
+            (final_path.stem().string() + ".json");
 
         auto now_utc = std::chrono::system_clock::now();
         auto time_utc = std::chrono::system_clock::to_time_t(now_utc);
         std::stringstream ts;
         ts << std::put_time(std::gmtime(&time_utc), "%Y-%m-%dT%H:%M:%S.000Z");
 
+        nlohmann::json metadata = {
+            {"favorite", false},
+            {"tags", nlohmann::json::array()},
+            {"playheadPosition", 0},
+            {"lastModified", ts.str()}
+        };
+
+        if (!current_game.empty()) {
+            metadata["game"] = current_game;
+        }
+
+        if (has_per_app_tracks) {
+            bool any_per_app_audio = false;
+            nlohmann::json tracks_json = nlohmann::json::array();
+            for (const auto& t : audio_tracks) {
+                if ((t.role == "game" || t.role == "custom") && t.has_audio) {
+                    any_per_app_audio = true;
+                }
+                nlohmann::json entry = {
+                    {"index", t.index},
+                    {"id", t.id},
+                    {"label", t.label},
+                    {"role", t.role},
+                    {"hasAudio", t.has_audio},
+                    {"enabled", t.enabled},
+                    {"muted", t.muted},
+                    {"volume", t.volume}
+                };
+                if (!t.apps.empty()) {
+                    entry["apps"] = t.apps;
+                }
+                tracks_json.push_back(std::move(entry));
+            }
+
+            const auto& t1 = audio_tracks[0];
+            const auto& t2 = audio_tracks[1];
+            metadata["audio"] = {
+                {"mode", any_per_app_audio ? "per-app" : "system-backup"},
+                {"track1", {{"enabled", t1.enabled}, {"muted", t1.muted}, {"volume", t1.volume}}},
+                {"track2", {{"enabled", t2.enabled}, {"muted", t2.muted}, {"volume", t2.volume}}},
+                {"tracks", std::move(tracks_json)}
+            };
+        } else {
+            metadata["audio"] = {
+                {"track1", true},
+                {"track2", true}
+            };
+        }
+
         std::ofstream metadata_file(metadata_path);
         if (metadata_file.is_open()) {
-            metadata_file << "{\n";
-            metadata_file << "  \"favorite\": false,\n";
-            metadata_file << "  \"tags\": [],\n";
-            metadata_file << "  \"game\": \"" << escape_json_string(current_game) << "\",\n";
-            metadata_file << "  \"audio\": {\n";
-            metadata_file << "    \"track1\": true,\n";
-            metadata_file << "    \"track2\": true\n";
-            metadata_file << "  },\n";
-            metadata_file << "  \"playheadPosition\": 0,\n";
-            metadata_file << "  \"lastModified\": \"" << ts.str() << "\"\n";
-            metadata_file << "}\n";
+            metadata_file << metadata.dump(2) << "\n";
             metadata_file.close();
             return true;
         }
+        LOG_WARNING("[GAME_TAG] Failed to open metadata file for writing: " + metadata_path.string());
         return false;
     } catch (const std::exception& e) {
-        LOG_WARNING("[GAME_TAG] Failed to apply game tag and metadata: " + std::string(e.what()));
+        LOG_WARNING("[GAME_TAG] Failed to apply clip tag and metadata: " + std::string(e.what()));
         return false;
     }
 }
@@ -174,16 +223,14 @@ bool ReplayManager::initialize()
     }
     LOG_INFO("[REPLAY] Output object created successfully");
 
-    // Connect encoders
+    // Connect encoders (contiguous 0..N-1 for obs-ffmpeg-mux)
     auto& encoder = EncoderManager::instance();
     obs_encoder_t* video_enc = encoder.get_video_encoder();
-    obs_encoder_t* audio_enc1 = encoder.get_audio_encoder_track1();
-    obs_encoder_t* audio_enc2 = encoder.get_audio_encoder_track2();
+    const size_t audio_count = encoder.audio_encoder_count();
 
     LOG_INFO("[REPLAY] Connecting encoders...");
     LOG_INFO("  Video encoder: " + std::string(video_enc ? "VALID" : "NULL"));
-    LOG_INFO("  Audio encoder 1 (Desktop): " + std::string(audio_enc1 ? "VALID" : "NULL"));
-    LOG_INFO("  Audio encoder 2 (Mic): " + std::string(audio_enc2 ? "VALID" : "NULL"));
+    LOG_INFO("  Audio encoders: " + std::to_string(audio_count));
 
     if (!video_enc) {
         last_error_ = "Video encoder is NULL";
@@ -195,7 +242,7 @@ bool ReplayManager::initialize()
 
     obs_api::output_set_video_encoder(replay_output_, video_enc);
     LOG_INFO("[REPLAY] Video encoder connected");
-    
+
     // CaptureManager already connects this source to OBS's global video mix.
     // Replay outputs consume the encoder's video mix; OBS 31 has no
     // per-output video-source setter.
@@ -207,19 +254,21 @@ bool ReplayManager::initialize()
         LOG_WARNING("[REPLAY] WARNING: Video output source is NULL - black video likely!");
         LOG_WARNING("[REPLAY]   Make sure capture sources were initialized before replay buffer");
     }
-    
-    obs_api::output_set_audio_encoder(replay_output_, audio_enc1, 0);
-    LOG_INFO("[REPLAY] Audio encoder 1 connected to track 0");
-    
-    if (audio_enc2) {
-        obs_api::output_set_audio_encoder(replay_output_, audio_enc2, 1);
-        LOG_INFO("[REPLAY] Audio encoder 2 connected to track 1");
+
+    uint32_t mixer_mask = 0;
+    for (size_t i = 0; i < audio_count && i < 6; ++i) {
+        obs_encoder_t* aenc = encoder.get_audio_encoder(i);
+        if (!aenc) break;
+        obs_api::output_set_audio_encoder(replay_output_, aenc, i);
+        mixer_mask |= (1u << static_cast<uint32_t>(i));
+        LOG_INFO("[REPLAY] Audio encoder " + std::to_string(i + 1) + " connected to track index " + std::to_string(i));
     }
 
-    // Enable audio mixer tracks (0x03 = binary 11 = tracks 1 and 2)
-    LOG_INFO("[REPLAY] Enabling audio mixer tracks (0x03)...");
-    obs_api::output_set_mixers(replay_output_, 0x03);
-    LOG_INFO("[REPLAY] Audio tracks 1 and 2 enabled");
+    if (mixer_mask == 0) mixer_mask = 0x03;
+    char mixer_hex[16];
+    std::snprintf(mixer_hex, sizeof(mixer_hex), "0x%02X", mixer_mask);
+    LOG_INFO("[REPLAY] Enabling audio mixer bitmask: " + std::string(mixer_hex));
+    obs_api::output_set_mixers(replay_output_, mixer_mask);
 
     // Connect signals for save notification
     LOG_INFO("[REPLAY] Connecting signal handlers...");
@@ -535,6 +584,17 @@ bool ReplayManager::save_clip()
     LOG_INFO("    Desktop Audio: " + std::string(audio.system_audio_enabled ? "enabled" : "disabled"));
     LOG_INFO("    Microphone: " + std::string(audio.microphone_enabled ? "enabled" : "disabled"));
     
+    // Snapshot per-app track activity right at save trigger time so the activity window
+    // reflects the clip buffer rather than whatever happens while OBS finishes writing.
+    {
+        std::string game_for_save = current_game();
+        auto track_snapshot = AppAudioManager::instance().is_active()
+            ? AppAudioManager::instance().snapshot_clip_tracks(config.buffer_seconds(), game_for_save)
+            : std::vector<ClipAudioTrackSnapshot>{};
+        std::lock_guard<std::mutex> lock(current_game_mutex_);
+        pending_audio_tracks_ = std::move(track_snapshot);
+    }
+
     FILETIME save_start_ft;
     GetSystemTimeAsFileTime(&save_start_ft);
     ULARGE_INTEGER save_start_uli;
@@ -712,15 +772,24 @@ void ReplayManager::on_replay_saved(void* data, calldata_t* calldata)
             LOG_INFO("  File Size: " + std::to_string(file_size / 1024 / 1024) + " MB");
             LOG_INFO("  File EXISTS: YES");
 
-            std::string current_game = self->current_game();
-            if (!current_game.empty()) {
-                LOG_INFO("[GAME_TAG] Game detected for this clip: " + current_game);
-
+            std::string current_game;
+            std::vector<ClipAudioTrackSnapshot> audio_tracks;
+            {
+                std::lock_guard<std::mutex> lock(self->current_game_mutex_);
+                current_game = self->current_game_;
+                audio_tracks = self->pending_audio_tracks_;
+            }
+            if (!current_game.empty() || audio_tracks.size() > 2) {
+                if (!current_game.empty()) {
+                    LOG_INFO("[GAME_TAG] Game detected for this clip: " + current_game);
+                }
                 std::string final_path;
-                if (apply_game_tag_and_metadata(path, dir, current_game, final_path)) {
+                const bool meta_ok = apply_clip_tag_and_metadata(path, dir, current_game, audio_tracks, final_path);
+                if (!final_path.empty()) {
                     self->last_saved_file_ = final_path;
-                    LOG_INFO("[GAME_TAG] Renamed clip to: " + final_path);
-                    LOG_INFO("[GAME_TAG] Created metadata file");
+                }
+                if (meta_ok) {
+                    LOG_INFO("[GAME_TAG] Saved clip metadata for: " + final_path);
                 }
             } else {
                 LOG_INFO("[GAME_TAG] No game detected for this clip");
@@ -797,15 +866,24 @@ void ReplayManager::on_replay_saved(void* data, calldata_t* calldata)
             self->last_saved_file_ = latest_file;
 
             std::filesystem::path fspath(latest_file);
-            std::string current_game = self->current_game();
-            if (!current_game.empty()) {
-                LOG_INFO("[GAME_TAG] Game detected for this clip (fallback path): " + current_game);
-
+            std::string current_game;
+            std::vector<ClipAudioTrackSnapshot> audio_tracks;
+            {
+                std::lock_guard<std::mutex> lock(self->current_game_mutex_);
+                current_game = self->current_game_;
+                audio_tracks = self->pending_audio_tracks_;
+            }
+            if (!current_game.empty() || audio_tracks.size() > 2) {
+                if (!current_game.empty()) {
+                    LOG_INFO("[GAME_TAG] Game detected for this clip (fallback path): " + current_game);
+                }
                 std::string final_path;
-                if (apply_game_tag_and_metadata(latest_file, dir, current_game, final_path)) {
+                const bool meta_ok = apply_clip_tag_and_metadata(latest_file, dir, current_game, audio_tracks, final_path);
+                if (!final_path.empty()) {
                     self->last_saved_file_ = final_path;
-                    LOG_INFO("[GAME_TAG] Renamed clip to: " + final_path);
-                    LOG_INFO("[GAME_TAG] Created metadata file");
+                }
+                if (meta_ok) {
+                    LOG_INFO("[GAME_TAG] Saved clip metadata (fallback path) for: " + final_path);
                 }
             } else {
                 LOG_INFO("[GAME_TAG] No game detected for this clip (fallback path)");

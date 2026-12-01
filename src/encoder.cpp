@@ -1,8 +1,10 @@
 #include "encoder.h"
+#include "capture.h"
 #include "logger.h"
 #include "config.h"
 #include "obs_core.h"
 
+#include <algorithm>
 #include <cstring>  // For strcmp
 
 namespace clipvault {
@@ -114,15 +116,12 @@ void EncoderManager::shutdown()
 
     LOG_INFO("Shutting down encoders...");
 
-    if (audio_encoder_2_) {
-        obs_api::encoder_release(audio_encoder_2_);
-        audio_encoder_2_ = nullptr;
+    for (auto it = audio_encoders_.rbegin(); it != audio_encoders_.rend(); ++it) {
+        if (*it) {
+            obs_api::encoder_release(*it);
+        }
     }
-
-    if (audio_encoder_1_) {
-        obs_api::encoder_release(audio_encoder_1_);
-        audio_encoder_1_ = nullptr;
-    }
+    audio_encoders_.clear();
 
     if (video_encoder_) {
         obs_api::encoder_release(video_encoder_);
@@ -319,43 +318,42 @@ obs_data_t* EncoderManager::create_nvenc_settings(
 bool EncoderManager::create_audio_encoders()
 {
     const auto& audio_cfg = ConfigManager::instance().audio();
+    const size_t track_count = std::clamp<size_t>(CaptureManager::instance().total_audio_tracks(), 2, 6);
 
-    LOG_INFO("  Creating audio encoders...");
+    LOG_INFO("  Creating " + std::to_string(track_count) + " contiguous AAC audio encoder(s)...");
 
     obs_data_t* settings = obs_api::data_create();
+    if (!settings) {
+        last_error_ = "Failed to allocate audio encoder settings";
+        LOG_ERROR(last_error_);
+        return false;
+    }
     obs_api::data_set_int(settings, "bitrate", audio_cfg.bitrate);
 
-    // Track 1: Desktop audio (mixer index 0)
-    LOG_INFO("    Creating AAC encoder for Track 1 (Desktop Audio)...");
-    audio_encoder_1_ = obs_api::audio_encoder_create("ffmpeg_aac", "aac_track1", settings, 0, nullptr);
+    audio_encoders_.clear();
+    audio_encoders_.reserve(track_count);
 
-    if (!audio_encoder_1_) {
-        obs_api::data_release(settings);
-        last_error_ = "Failed to create audio encoder for track 1";
-        LOG_ERROR(last_error_);
-        return false;
+    for (size_t i = 0; i < track_count; ++i) {
+        const std::string name = "aac_track" + std::to_string(i + 1);
+        obs_encoder_t* enc = obs_api::audio_encoder_create("ffmpeg_aac", name.c_str(), settings, i, nullptr);
+        if (!enc) {
+            obs_api::data_release(settings);
+            for (obs_encoder_t* prev : audio_encoders_) {
+                if (prev) obs_api::encoder_release(prev);
+            }
+            audio_encoders_.clear();
+            last_error_ = "Failed to create audio encoder for track " + std::to_string(i + 1);
+            LOG_ERROR(last_error_);
+            return false;
+        }
+        obs_api::encoder_set_audio(enc, obs_api::get_audio());
+        audio_encoders_.push_back(enc);
+        LOG_INFO("    Track " + std::to_string(i + 1) + " AAC encoder created (mixer " + std::to_string(i) + ")");
     }
-    obs_api::encoder_set_audio(audio_encoder_1_, obs_api::get_audio());
-    LOG_INFO("      Track 1 AAC encoder created");
-
-    // Track 2: Microphone (mixer index 1)
-    LOG_INFO("    Creating AAC encoder for Track 2 (Microphone)...");
-    audio_encoder_2_ = obs_api::audio_encoder_create("ffmpeg_aac", "aac_track2", settings, 1, nullptr);
-
-    if (!audio_encoder_2_) {
-        obs_api::data_release(settings);
-        obs_api::encoder_release(audio_encoder_1_);
-        audio_encoder_1_ = nullptr;
-        last_error_ = "Failed to create audio encoder for track 2";
-        LOG_ERROR(last_error_);
-        return false;
-    }
-    obs_api::encoder_set_audio(audio_encoder_2_, obs_api::get_audio());
-    LOG_INFO("      Track 2 AAC encoder created");
 
     obs_api::data_release(settings);
 
-    LOG_INFO("    Audio encoders: AAC @ " + std::to_string(audio_cfg.bitrate) + "kbps");
+    LOG_INFO("    Audio encoders: " + std::to_string(track_count) + "x AAC @ " + std::to_string(audio_cfg.bitrate) + "kbps");
     return true;
 }
 

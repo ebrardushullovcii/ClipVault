@@ -1,4 +1,5 @@
 #include "capture.h"
+#include "app_audio.h"
 #include "logger.h"
 #include "config.h"
 #include "obs_core.h"
@@ -137,11 +138,14 @@ bool CaptureManager::initialize()
 
 void CaptureManager::shutdown()
 {
-    if (!initialized_ && !microphone_ && !desktop_audio_ && !video_source_ && !scene_) {
+    if (!initialized_ && !microphone_ && !desktop_audio_ && !video_source_ && !scene_ && !AppAudioManager::instance().is_active()) {
         return;
     }
 
     LOG_INFO("Shutting down capture sources...");
+
+    // Stop and detach per-app audio sources first (channels 3..6)
+    AppAudioManager::instance().shutdown();
 
     if (microphone_) {
         obs_api::set_output_source(2, nullptr);
@@ -321,10 +325,13 @@ bool CaptureManager::create_monitor_source()
 bool CaptureManager::create_audio_sources()
 {
     const auto& audio_cfg = ConfigManager::instance().audio();
+    const bool per_app_mode = audio_cfg.capture_mode == "per_app";
 
-    // Create desktop audio (system audio - what you hear)
-    if (audio_cfg.system_audio_enabled) {
-        LOG_INFO("  Creating desktop audio capture...");
+    // Create desktop audio (Track 1: full system audio, or muted-by-default System Backup in per_app mode)
+    if (audio_cfg.system_audio_enabled || per_app_mode) {
+        LOG_INFO(per_app_mode
+            ? "  Creating System Audio (Backup) capture on Track 1..."
+            : "  Creating desktop audio capture...");
 
         obs_data_t* settings = obs_api::data_create();
         // Use device_id from config, default to "default" if empty
@@ -388,7 +395,18 @@ bool CaptureManager::create_audio_sources()
         LOG_INFO("    Microphone -> Track 2");
     }
 
+    // Tracks 3..6: Per-App Audio sources (if enabled and Windows 10 2004+ supports process loopback)
+    if (!AppAudioManager::instance().initialize()) {
+        LOG_WARNING("  Per-app audio initialization failed; falling back to classic 2-track audio");
+        AppAudioManager::instance().shutdown();
+    }
+
     return true;
+}
+
+size_t CaptureManager::total_audio_tracks() const
+{
+    return 2 + AppAudioManager::instance().slot_count();
 }
 
 obs_source_t* CaptureManager::get_output_source() const

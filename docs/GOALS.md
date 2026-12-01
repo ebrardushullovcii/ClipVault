@@ -11,7 +11,7 @@ The core promise:
 - Always-on replay buffer while ClipVault is running.
 - F9 by default saves the recent buffer without interrupting gameplay.
 - Saved clips are ordinary MP4 files.
-- Desktop/game audio and microphone audio stay on separate tracks.
+- Desktop/game audio and microphone audio stay on separate tracks, with optional per-app multi-track isolation (up to 6 tracks) keeping System Audio as a muted safety backup.
 - The Electron UI lets users browse, trim, adjust audio, tag, and export clips.
 
 ## User Experience Goals

@@ -16,6 +16,8 @@ struct calldata;
 struct proc_handler;
 struct obs_scene;
 struct obs_scene_item;
+struct obs_source_info;
+struct obs_source_audio;
 
 typedef struct obs_data obs_data_t;
 typedef struct obs_source obs_source_t;
@@ -40,6 +42,12 @@ namespace obs_api {
     void data_set_int(obs_data_t* data, const char* name, long long val);
     void data_set_bool(obs_data_t* data, const char* name, bool val);
     void data_set_string(obs_data_t* data, const char* name, const char* val);
+    const char* data_get_string(obs_data_t* data, const char* name);
+
+    // Custom source registration & async audio output
+    void register_source_s(const struct obs_source_info* info, size_t size);
+    void source_output_audio(obs_source_t* source, const struct obs_source_audio* audio);
+    uint64_t get_time_ns();
 
     // Source functions
     obs_source_t* source_create(const char* id, const char* name, obs_data_t* settings, obs_data_t* hotkey_data);

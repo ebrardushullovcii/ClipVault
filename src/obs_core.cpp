@@ -25,6 +25,10 @@ using obs_data_release_t = void(*)(obs_data_t *data);
 using obs_data_set_int_t = void(*)(obs_data_t *data, const char *name, long long val);
 using obs_data_set_bool_t = void(*)(obs_data_t *data, const char *name, bool val);
 using obs_data_set_string_t = void(*)(obs_data_t *data, const char *name, const char *val);
+using obs_data_get_string_t = const char*(*)(obs_data_t *data, const char *name);
+using obs_register_source_s_t = void(*)(const struct obs_source_info *info, size_t size);
+using obs_source_output_audio_t = void(*)(obs_source_t *source, const struct obs_source_audio *audio);
+using os_gettime_ns_t = uint64_t(*)(void);
 using obs_source_create_t = obs_source_t*(*)(const char *id, const char *name, obs_data_t *settings, obs_data_t *hotkey_data);
 using obs_source_release_t = void(*)(obs_source_t *source);
 using obs_source_set_audio_mixers_t = void(*)(obs_source_t *source, uint32_t mixers);
@@ -111,6 +115,10 @@ static obs_data_release_t g_obs_data_release = nullptr;
 static obs_data_set_int_t g_obs_data_set_int = nullptr;
 static obs_data_set_bool_t g_obs_data_set_bool = nullptr;
 static obs_data_set_string_t g_obs_data_set_string = nullptr;
+static obs_data_get_string_t g_obs_data_get_string = nullptr;
+static obs_register_source_s_t g_obs_register_source_s = nullptr;
+static obs_source_output_audio_t g_obs_source_output_audio = nullptr;
+static os_gettime_ns_t g_os_gettime_ns = nullptr;
 static obs_source_create_t g_obs_source_create = nullptr;
 static obs_source_release_t g_obs_source_release = nullptr;
 static obs_source_set_audio_mixers_t g_obs_source_set_audio_mixers = nullptr;
@@ -223,6 +231,10 @@ static bool load_obs_functions()
     g_obs_data_set_int = (obs_data_set_int_t)GetProcAddress(g_obs_module, "obs_data_set_int");
     g_obs_data_set_bool = (obs_data_set_bool_t)GetProcAddress(g_obs_module, "obs_data_set_bool");
     g_obs_data_set_string = (obs_data_set_string_t)GetProcAddress(g_obs_module, "obs_data_set_string");
+    g_obs_data_get_string = (obs_data_get_string_t)GetProcAddress(g_obs_module, "obs_data_get_string");
+    g_obs_register_source_s = (obs_register_source_s_t)GetProcAddress(g_obs_module, "obs_register_source_s");
+    g_obs_source_output_audio = (obs_source_output_audio_t)GetProcAddress(g_obs_module, "obs_source_output_audio");
+    g_os_gettime_ns = (os_gettime_ns_t)GetProcAddress(g_obs_module, "os_gettime_ns");
     g_obs_source_create = (obs_source_create_t)GetProcAddress(g_obs_module, "obs_source_create");
     g_obs_source_release = (obs_source_release_t)GetProcAddress(g_obs_module, "obs_source_release");
     g_obs_source_set_audio_mixers = (obs_source_set_audio_mixers_t)GetProcAddress(g_obs_module, "obs_source_set_audio_mixers");
@@ -606,6 +618,26 @@ void data_set_string(obs_data_t* data, const char* name, const char* val)
     if (g_obs_data_set_string && data) g_obs_data_set_string(data, name, val);
 }
 
+const char* data_get_string(obs_data_t* data, const char* name)
+{
+    return (g_obs_data_get_string && data) ? g_obs_data_get_string(data, name) : nullptr;
+}
+
+void register_source_s(const struct obs_source_info* info, size_t size)
+{
+    if (g_obs_register_source_s && info) g_obs_register_source_s(info, size);
+}
+
+void source_output_audio(obs_source_t* source, const struct obs_source_audio* audio)
+{
+    if (g_obs_source_output_audio && source && audio) g_obs_source_output_audio(source, audio);
+}
+
+uint64_t get_time_ns()
+{
+    return g_os_gettime_ns ? g_os_gettime_ns() : 0;
+}
+
 obs_source_t* source_create(const char* id, const char* name, obs_data_t* settings, obs_data_t* hotkey_data)
 {
     return g_obs_source_create ? g_obs_source_create(id, name, settings, hotkey_data) : nullptr;
@@ -869,8 +901,6 @@ void debug_log_output_state(obs_output_t* output, const char* label)
     const char* last_error = output_get_last_error(output);
 
     obs_encoder_t* video_enc = output_get_video_encoder(output);
-    obs_encoder_t* audio_enc0 = output_get_audio_encoder(output, 0);
-    obs_encoder_t* audio_enc1 = output_get_audio_encoder(output, 1);
 
     LOG_INFO(std::string("[DEBUG ") + label + "] Output State:");
     LOG_INFO(std::string("  ID: ") + (id ? id : "null"));
@@ -880,8 +910,12 @@ void debug_log_output_state(obs_output_t* output, const char* label)
     LOG_INFO(std::string("  Can capture: ") + (can_capture ? "yes" : "no"));
     LOG_INFO(std::string("  Last error: ") + (last_error ? last_error : "none"));
     LOG_INFO(std::string("  Video encoder: ") + (video_enc ? "connected" : "NULL"));
-    LOG_INFO(std::string("  Audio encoder 0: ") + (audio_enc0 ? "connected" : "NULL"));
-    LOG_INFO(std::string("  Audio encoder 1: ") + (audio_enc1 ? "connected" : "NULL"));
+    for (size_t i = 0; i < 6; ++i) {
+        obs_encoder_t* aenc = output_get_audio_encoder(output, i);
+        if (aenc || i < 2) {
+            LOG_INFO("  Audio encoder " + std::to_string(i) + ": " + (aenc ? "connected" : "NULL"));
+        }
+    }
 
     if (video_enc) {
         const char* venc_id = encoder_get_id(video_enc);
@@ -889,6 +923,7 @@ void debug_log_output_state(obs_output_t* output, const char* label)
         LOG_INFO(std::string("    Video encoder ID: ") + (venc_id ? venc_id : "null"));
         LOG_INFO(std::string("    Video encoder active: ") + (venc_active ? "yes" : "no"));
     }
+    obs_encoder_t* audio_enc0 = output_get_audio_encoder(output, 0);
     if (audio_enc0) {
         const char* aenc_id = encoder_get_id(audio_enc0);
         bool aenc_active = encoder_active(audio_enc0);

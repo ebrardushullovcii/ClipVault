@@ -78,6 +78,18 @@ Why: the editor depends on separate desktop and microphone tracks for muting, vo
 
 Use OBS's public active-reference API, balance each explicit activation, and detach output channels before releasing capture sources. Leaving channel references alive until OBS teardown caused intermittent shutdown crashes in packaged-runtime tests.
 
+### Per-App Multi-Track Audio Uses An In-Process OBS Source And System Backup
+
+Decision: opt-in per-app audio stays inside libobs's 6-track ceiling (`MAX_AUDIO_MIXES = 6`) with Track 1 reserved for full System Audio (`wasapi_output_capture`) as a muted-by-default safety backup, Track 2 for Microphone, and Tracks 3–6 for customizable per-app tracks (`Game (Auto)`, `Voice Chat`, `Music`, `Browser`). `ClipVault.exe` registers `"clipvault_app_audio"` directly via `obs_register_source_s` and pushes float stereo PCM from Windows's `VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK` (`ActivateAudioInterfaceAsync` with an `IAgileObject` completion handler, avoiding extra OBS plugin DLLs and MinGW WRL dependencies).
+
+Why: Windows cannot exclude multiple arbitrary processes from a single system loopback stream, and standard external media players only play Track 1 by default. Keeping full System Audio on Track 1 preserves raw MP4 playback compatibility and guarantees zero lost audio if an unlisted app plays or Windows loopback glitches. In the editor, silent per-app tracks are hidden per clip via a rolling per-second peak ring buffer, Track 1 is extracted lazily only when toggled on (auto-muting per-app tracks to avoid double audio), and Track 1 auto-enables when a clip has zero active per-app audio. Matching active audio sessions (`IAudioSessionManager2`) plus process-tree root deduplication lets minimized tray apps (Discord, Spotify) capture cleanly without doubling parent+child audio, excludes ClipVault's own PID (`clip_saved.wav`), and recycles loopback clients during silence gaps after long uptime to mitigate Windows/OBS #8064 crackling.
+
+### Four-Layer Local Game Detection And Rolling Clip Timeline
+
+Decision: game detection combines (1) local launcher manifests (Steam `libraryfolders.vdf`/`appmanifest_*.acf`, Epic `.item`, Riot metadata, GOG, Battle.net, Xbox), (2) Windows `HKCU\System\GameConfigStore\Children`, (3) bundled `games_database.json` plus user custom/ignored overrides, and (4) read-only no-injection engine/PE heuristics (Unity, Unreal, fullscreen + active audio + DirectX/Vulkan PE imports). Apps assigned to explicit non-game audio tracks always take precedence and are never detected as games. A 1 Hz rolling timeline across `buffer_seconds` locks the active game across Alt-Tab and selects the dominant game in the clip window on save.
+
+Why: checking only the foreground window at the instant F9 is pressed mis-tags or drops games when the user Alt-Tabs to Discord or closes a match right before clipping, and relying solely on a static JSON database misses newly released games. All four layers stay 100% local and anti-cheat safe without game hooks or injection.
+
 ### Encoder Fallback Order Is Intentional
 
 Decision: automatic video encoding tries NVENC variants first, then x264. Explicit `nvenc` or `x264` settings are respected.

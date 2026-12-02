@@ -82,25 +82,86 @@
     })
   }
 
-  /* ---------- autoplay video: pause offscreen, never autoplay with reduced motion ---------- */
+  /* ---------- autoplay video: preload early, play in view with stall recovery, never autoplay with reduced motion ---------- */
   const autoVideos = [...document.querySelectorAll('video[autoplay]')]
   function stopAutoplay(v) {
     v.removeAttribute('autoplay')
+    delete v.dataset.wantPlay
     v.pause()
     v.controls = true
+  }
+  function warmVideo(v) {
+    if (v.dataset.warmed) return
+    v.dataset.warmed = '1'
+    if (v.preload === 'none') {
+      v.preload = 'auto'
+      if (v.readyState === 0) v.load()
+    }
+  }
+  function safePlay(v) {
+    v.dataset.wantPlay = '1'
+    warmVideo(v)
+    const p = v.play()
+    if (p && p.catch) p.catch(() => {})
   }
   if (reduce.matches) {
     autoVideos.forEach(stopAutoplay)
   } else if (hasIO) {
+    autoVideos.forEach(v => {
+      let retries = 0
+      let stallTimer = null
+      const clearStall = () => {
+        if (stallTimer) { clearTimeout(stallTimer); stallTimer = null }
+      }
+      const retryIfWanted = () => {
+        if (v.dataset.wantPlay && v.hasAttribute('autoplay') && v.paused && !v.dataset.userPaused) {
+          const p = v.play()
+          if (p && p.catch) p.catch(() => {})
+        }
+      }
+      v.addEventListener('playing', () => { clearStall(); retries = 0; delete v.dataset.userPaused })
+      v.addEventListener('loadeddata', retryIfWanted)
+      v.addEventListener('canplay', retryIfWanted)
+      v.addEventListener('pause', () => {
+        if (v.dataset.wantPlay && v.readyState >= 2) v.dataset.userPaused = '1'
+      })
+      v.addEventListener('stalled', () => {
+        if (!v.dataset.wantPlay || !v.hasAttribute('autoplay') || retries >= 2 || stallTimer) return
+        stallTimer = setTimeout(() => {
+          stallTimer = null
+          if (!v.dataset.wantPlay || v.readyState >= 3) return
+          retries += 1
+          const at = v.currentTime
+          v.load()
+          if (at > 0) v.currentTime = at
+          const p = v.play()
+          if (p && p.catch) p.catch(() => {})
+        }, 2500)
+      })
+      v.addEventListener('pointerenter', () => {
+        if (v.hasAttribute('autoplay') && v.paused && !v.dataset.userPaused) safePlay(v)
+      })
+    })
+    const preloader = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue
+        warmVideo(entry.target)
+        preloader.unobserve(entry.target)
+      }
+    }, { rootMargin: '700px 0px', threshold: 0.01 })
     const vio = new IntersectionObserver(entries => {
       for (const entry of entries) {
         const v = entry.target
         if (!v.hasAttribute('autoplay')) continue
-        if (entry.isIntersecting) v.play().catch(() => {})
-        else v.pause()
+        if (entry.isIntersecting) {
+          if (!v.dataset.userPaused) safePlay(v)
+        } else {
+          delete v.dataset.wantPlay
+          v.pause()
+        }
       }
-    }, { threshold: 0.2 })
-    autoVideos.forEach(v => vio.observe(v))
+    }, { rootMargin: '80px 0px', threshold: 0.15 })
+    autoVideos.forEach(v => { preloader.observe(v); vio.observe(v) })
   }
   reduce.addEventListener?.('change', e => { if (e.matches) autoVideos.forEach(stopAutoplay) })
 

@@ -1743,9 +1743,17 @@ let cachedGameAliasMapSourcePath: string | null = null
 let cachedGameAliasMapSourceMtimeMs = 0
 const DISCORD_WEBHOOK_RENDERER_PLACEHOLDER = 'configured'
 const WINDOWS_RESERVED_FILENAME_CHARS_REGEX = /[<>:"/\\|?*]/
+const WINDOWS_RESERVED_DEVICE_NAME_REGEX = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i
 
 const isSafeClipId = (clipId: string): boolean => {
-  if (!clipId.trim() || WINDOWS_RESERVED_FILENAME_CHARS_REGEX.test(clipId)) {
+  if (
+    !clipId.trim() ||
+    clipId === '.' ||
+    clipId === '..' ||
+    /[. ]$/.test(clipId) ||
+    WINDOWS_RESERVED_FILENAME_CHARS_REGEX.test(clipId) ||
+    WINDOWS_RESERVED_DEVICE_NAME_REGEX.test(clipId)
+  ) {
     return false
   }
 

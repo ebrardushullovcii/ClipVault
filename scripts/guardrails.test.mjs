@@ -83,3 +83,17 @@ test('replay saving uses proc_handler_call("save") and handles the "saved" callb
   assert.match(replay, /proc_handler_call\s*\([^)]*"save"/, 'Replay save must invoke proc_handler_call(..., "save", ...)')
   assert.match(replay, /signal_handler_connect\s*\([^)]*"saved"/, 'Replay must handle the "saved" signal callback')
 })
+
+test('clip ID and path containment helpers reject Windows reserved device names and keep inclusive root checks', () => {
+  const mainTs = read('ui/src/main/main.ts')
+  assert.match(
+    mainTs,
+    /WINDOWS_RESERVED_DEVICE_NAME_REGEX\s*=\s*\/\^\(con\|prn\|aux\|nul\|com\[1-9\]\|lpt\[1-9\]\)/i,
+    'isSafeClipId must guard against Windows reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)'
+  )
+  assert.match(
+    mainTs,
+    /const isPathWithinRoot[\s\S]{0,250}relativePath === ''/,
+    'isPathWithinRoot in main.ts must remain inclusive of root equality (relativePath === "")'
+  )
+})

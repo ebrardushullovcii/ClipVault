@@ -6,6 +6,8 @@
     "turquoiseOnLight": "#00877F"
   },
   "masters": [
+    "source/ribbon.png",
+    "source/ribbon-transparent.png",
     "source/icon.svg",
     "source/icon-small.svg",
     "source/wordmark.svg"
@@ -78,6 +80,7 @@
     "logos/mark-black.png",
     "logos/app-icon.svg",
     "logos/app-icon.png",
+    "logos/mark-transparent.png",
     "web/favicon.svg",
     "web/favicon.ico",
     "web/favicon-16.png",

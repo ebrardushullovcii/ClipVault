@@ -1,6 +1,6 @@
 # ClipVault brand assets
 
-The outlined SVG masters in `source/` preserve the approved angular C, turquoise play symbol, and white/turquoise wordmark. They contain no font dependencies, gradients, or textures. Run `npm run brand:build` to export and synchronize the assets; open `preview.html` to check actual-size icons on both themes.
+The original Ribbon tile is in `source/ribbon.png`. Use `source/ribbon-transparent.png` for the full-color emblem without its tile. The outlined SVGs provide scalable versions of the ribbon, D-pad and wordmark. The light-background and monochrome marks use solid fills for contrast. Run `npm run brand:build` to synchronize the exports, then open `preview.html` to compare actual-size icons on both themes.
 
 - `windows/`: multi-resolution app and tray ICOs plus exact-size PNGs for Explorer, executables, Task Manager, taskbar, Start, shortcuts, drag previews, and notifications.
 - `logos/`: transparent SVG/PNG wordmarks and standalone marks for dark/light backgrounds, plus single-color versions. Light-background turquoise is darker to preserve contrast.

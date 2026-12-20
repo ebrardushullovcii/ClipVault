@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-20
+
+### Changed
+
+- Updated the ClipVault icon and wordmark across the editor, setup wizard, Windows shortcuts, tray, installer and website.
+- Reject invalid clip IDs, including reserved Windows device names and IDs ending in a period or space.
+
 ## [2.0.0] - 2026-12-01
 
 ### Added

@@ -27,9 +27,23 @@ async function png(svg, width, height) {
     .resize(width, height).png().toBuffer()
 }
 const removePlate = svg => svg.replace(/\s*<rect[^>]+\/>/, '')
-const mark = removePlate(icon)
-const darkInk = svg => svg.replaceAll('#FFFFFF', '#141B1E').replaceAll('#00D6CF', '#00877F')
-const mono = (svg, color) => svg.replaceAll('#FFFFFF', color).replaceAll('#00D6CF', color)
+const mark = removePlate(icon).replace(/\s*<path id="halo"[^>]+\/>/, '')
+// Keep the folded ribbon on dark surfaces. Use solid ink for light and one-color marks.
+const flat = svg => svg
+  .replace(/<defs>[\s\S]*?<\/defs>/, '')
+  .replace(/<g id="twists">[\s\S]*?<\/g>/, '')
+  .replace(/^[ \t]+$/gm, '')
+  .replace('fill="url(#silk)"', 'fill="#FFFFFF"')
+  .replace('fill="url(#aqua)" stroke="url(#edge)" stroke-width="9"', 'fill="#00D6CF"')
+// The approved PNG is the source for full-color tiles, including the original enamel and glow.
+const tile = await readFile(join(brand, 'source/ribbon.png'))
+async function tilePng(size) {
+  if (size <= 20) return png(small, size, size)
+  if (size === 1024) return tile
+  return sharp(tile).resize(size, size).png().toBuffer()
+}
+const darkInk = svg => flat(svg).replaceAll('#FFFFFF', '#141B1E').replaceAll('#00D6CF', '#00877F')
+const mono = (svg, color) => flat(svg).replaceAll('#FFFFFF', color).replaceAll('#00D6CF', color)
 const wrap = (width, height, contents) => `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">${contents}</svg>`
 function nest(svg, x, y, width, height) {
   return svg.replace('<svg ', `<svg x="${x}" y="${y}" width="${width}" height="${height}" `)
@@ -39,7 +53,7 @@ function nest(svg, x, y, width, height) {
 async function ico(sizes) {
   const entries = []
   for (const size of sizes) {
-    const rendered = await png(size <= 20 ? small : icon, size, size)
+    const rendered = await tilePng(size)
     let bytes = rendered
     if (size < 256) {
       const rgba = await sharp(rendered).ensureAlpha().raw().toBuffer()
@@ -91,7 +105,7 @@ async function bmp(svg, width, height) {
 
 const windowsSizes = [16,20,24,30,32,36,40,48,60,64,72,80,96,128,256,512,1024]
 for(const size of windowsSizes) {
-  await save(`assets/brand/windows/app-${size}.png`, await png(size<=20?small:icon,size,size))
+  await save(`assets/brand/windows/app-${size}.png`, await tilePng(size))
 }
 await save('assets/brand/windows/app.ico', await ico(windowsSizes.filter(s=>s<=256)))
 await save('assets/brand/windows/tray.ico', await ico([16,20,24,32,40,48,64]))
@@ -108,10 +122,12 @@ for(const [name, svg] of Object.entries({
 })) {
   await save(`assets/brand/logos/${name}.svg`, svg)
   const wide = name.startsWith('wordmark')
-  await save(`assets/brand/logos/${name}.png`, await png(svg, wide?1580:1024,wide?490:1024))
+  const bitmap = name === 'app-icon' ? tile : await png(svg, wide?1580:1024,wide?490:1024)
+  await save(`assets/brand/logos/${name}.png`, bitmap)
   if(wide) await save(`assets/brand/logos/${name}@2x.png`, await png(svg,3160,980))
 }
 
+await copy('assets/brand/source/ribbon-transparent.png','assets/brand/logos/mark-transparent.png')
 const webDir = 'assets/brand/web'
 await save(`${webDir}/favicon.svg`, small)
 await save(`${webDir}/favicon.ico`, await ico([16,24,32,48,64,256]))
@@ -119,11 +135,11 @@ for(const size of [16,32,48,64]) {
   await copy(`assets/brand/windows/app-${size}.png`, `${webDir}/favicon-${size}.png`)
 }
 // Touch icons are opaque; maskable icons keep the emblem inside the safe circle.
-const touch = icon.replace('rx="208"', 'rx="0"')
+const touch = await sharp(tile).removeAlpha().resize(180,180).png().toBuffer()
 const maskable = wrap(1024,1024,`<rect width="1024" height="1024" fill="#141B1E"/>${nest(mark,102.4,102.4,819.2,819.2)}`)
-await save(`${webDir}/apple-touch-icon.png`, await png(touch,180,180))
+await save(`${webDir}/apple-touch-icon.png`, touch)
 for(const size of [192,512]) {
-  await save(`${webDir}/android-chrome-${size}.png`, await png(icon,size,size))
+  await save(`${webDir}/android-chrome-${size}.png`, await tilePng(size))
   await save(`${webDir}/maskable-${size}.png`, await png(maskable,size,size))
 }
 await save(`${webDir}/site.webmanifest`, JSON.stringify({
@@ -146,7 +162,7 @@ await save(`${webDir}/avatar.svg`,avatar)
 await save(`${webDir}/avatar-512.png`,await png(avatar,512,512))
 
 const sidebar=wrap(164,314,`<rect width="164" height="314" fill="#141B1E"/>
-${nest(icon,36,62,92,92)}${nest(wordmark,11,176,142,44)}
+${nest(icon.replaceAll('id="', 'id="tile-').replaceAll('url(#', 'url(#tile-'),36,62,92,92)}${nest(wordmark,11,176,142,44)}
 <text x="82" y="261" text-anchor="middle" fill="#A9B6BA" font-size="11" font-family="Segoe UI,Arial,sans-serif">Clutch now.</text>
 <text x="82" y="278" text-anchor="middle" fill="#A9B6BA" font-size="11" font-family="Segoe UI,Arial,sans-serif">Clip later.</text>`)
 const header=wrap(150,57,`<rect width="150" height="57" fill="#FFFFFF"/>${nest(darkInk(wordmark),9,7,132,42)}`)
@@ -181,7 +197,7 @@ await copy('assets/brand/logos/wordmark-dark.svg','marketing/video/public/brand/
 const iconRows=windowsSizes.filter(s=>s<=96).map(s=>`<div><img src="windows/app-${s}.png" width="${s}" height="${s}" alt="${s} pixel icon"><small>${s}px</small></div>`).join('')
 const review=`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClipVault brand assets</title>
 <style>body{margin:0;background:#0d1315;color:#f3f6f7;font:16px Segoe UI,Arial,sans-serif}main{max-width:1120px;margin:auto;padding:48px 28px}h1{font-size:28px;margin:0 0 12px}p{color:#a9b6ba}section{padding:26px;margin:24px 0;border:1px solid #344246;border-radius:16px}.row{display:flex;gap:20px;align-items:center;flex-wrap:wrap}.row>div{min-width:44px;display:flex;align-items:center;flex-direction:column;gap:12px}small{font-size:12px;opacity:.7}.light{background:#f4f6f7;color:#141b1e}.word{width:min(100%,560px);height:auto}.card{width:min(100%,700px);height:auto}.installer{display:flex;gap:24px;align-items:flex-start}a{color:#00d6cf}</style>
-<main><h1>ClipVault brand assets</h1><p>Outlined vector masters. Transparent logo exports. Icons shown at their actual pixel sizes.</p>
+<main><h1>ClipVault brand assets</h1><p>Ribbon artwork and vector masters. Transparent logo exports. Icons shown at their actual pixel sizes.</p>
 <section><img class="word" src="logos/wordmark-dark.svg" alt="ClipVault"><div class="row">${iconRows}</div></section>
 <section class="light"><img class="word" src="logos/wordmark-light.svg" alt="ClipVault"><div class="row">${iconRows}</div></section>
 <section class="row"><img src="windows/app-256.png" width="224" height="224" alt="App icon"><img src="logos/mark-dark.svg" width="224" height="224" alt="Transparent mark"></section>
@@ -191,7 +207,7 @@ const review=`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="v
 await save('assets/brand/preview.html',review)
 await save('assets/brand/manifest.json',JSON.stringify({
   colors:{background:'#141B1E',white:'#FFFFFF',turquoise:'#00D6CF',turquoiseOnLight:'#00877F'},
-  masters:['source/icon.svg','source/icon-small.svg','source/wordmark.svg'],
+  masters:['source/ribbon.png','source/ribbon-transparent.png','source/icon.svg','source/icon-small.svg','source/wordmark.svg'],
   windowsSizes, files:outputs.filter(p=>p.startsWith('assets/brand/')).map(p=>p.slice('assets/brand/'.length)),
 },null,2)+'\n')
 console.log(`Exported ${outputs.length} brand assets and runtime copies.`)

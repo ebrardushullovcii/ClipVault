@@ -14,10 +14,22 @@ const here = dirname(fileURLToPath(import.meta.url))
 const out = join(here, 'out')
 const [mode, ids = 'all', frames = '0'] = process.argv.slice(2)
 
+// The published filenames predate the final edits. Keep the production cut when refreshing the logo.
+const siteCuts = {
+  'riff-final-mashup': 'launch-film',
+  'final-hero': 'hero-wide',
+  'final-tour': 'tour-wide',
+  'hero-compact': 'hero-compact',
+  'tour-compact': 'tour-compact',
+  'library-wide': 'library-wide',
+  'library-compact': 'library-compact',
+  vertical: 'vertical',
+  exploded: 'exploded',
+}
 const serveUrl = await bundle({ entryPoint: join(here, 'src', 'index.ts') })
 const all = (await getCompositions(serveUrl)).map(c => c.id)
 const list =
-  ids === 'all'
+  ids === 'branded' ? Object.keys(siteCuts) : ids === 'all'
     ? all
     : ids === 'variants'
       ? all.filter(id => /^(launch|hero|trim|tour)-v[1-5]-/.test(id))
@@ -54,6 +66,8 @@ for (const id of list) {
   })
   console.log(`\n${id}: ${((Date.now() - started) / 1000).toFixed(0)}s`)
   // Web version: 1280 on the long side (960 for square), CRF 25, faststart, preserving crisp AAC audio!
+  const webName = ids === 'branded' ? siteCuts[id] : id
+  const webDir = ids === 'branded' ? join(here, '../sites/assets/video') : join(out, 'web')
   const scale =
     composition.width > composition.height
       ? 'scale=1280:-2'
@@ -63,15 +77,17 @@ for (const id of list) {
   execFileSync(
     'npx',
     [
-      'remotion', 'ffmpeg', '-y', '-v', 'error', '-i', full,
+      'remotion', 'ffmpeg', '-y', '-v', 'error',
+      ...(id === 'final-hero' ? ['-ss', '0.016667'] : []), '-i', full,
       '-vf', scale,
+      ...(['final-hero', 'final-tour'].includes(id) ? ['-r', '30'] : []),
       '-c:v', 'libx264', '-crf', '25', '-preset', 'medium', '-pix_fmt', 'yuv420p',
       '-c:a', 'aac', '-b:a', '160k', '-ar', '48000',
       '-movflags', '+faststart',
-      join(out, 'web', `${id}.mp4`),
+      join(webDir, `${webName}.mp4`),
     ],
     { stdio: 'inherit', shell: true, cwd: here }
   )
   const posterFrame = composition.props?.posterFrame ?? Math.floor(composition.durationInFrames * 0.35)
-  await renderStill({ serveUrl, composition, frame: posterFrame, output: join(out, 'web', `${id}.jpg`), imageFormat: 'jpeg', jpegQuality: 88, scale: 2 / 3 })
+  await renderStill({ serveUrl, composition, frame: posterFrame, output: join(webDir, `${webName}.jpg`), imageFormat: 'jpeg', jpegQuality: 88, scale: 2 / 3 })
 }

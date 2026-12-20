@@ -3,6 +3,12 @@
 Product videos and landing page concepts built from the real app. Generated media lives in `.out/`,
 `video/public/`, `video/out/` (all gitignored); `sites/assets/` holds the web-sized copies the pages use.
 
+## Refresh the Ribbon artwork
+
+Run `npm run brand:build` from the repository root. This also refreshes the icon and wordmark in Remotion’s local `public/brand` folder. For a new capture, refresh the library screenshots with the steps below before rendering. With the capture media in place, run `node render.mjs video branded` from `marketing/video` to rebuild the nine branded videos and posters in `sites/assets/video`. Run this **after** any general asset build so the older cuts cannot overwrite the production edits.
+
+The live launch film uses `riff-final-mashup`, the hero uses `final-hero`, and the tour uses `final-tour`. Netlify versions their URLs at build time. The gameplay loop and editor-only cut have no ClipVault emblem and still use the existing CDN URLs.
+
 ## Pipeline
 
 1. **Isolated app** (`capture/`): `node prepare-app.mjs` copies `ui/release/win-unpacked` into `.out/app`,

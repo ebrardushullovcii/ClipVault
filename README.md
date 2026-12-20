@@ -1,4 +1,4 @@
-# ClipVault
+# <img src="assets/brand/windows/app-64.png" width="36" height="36" alt=""> ClipVault
 
 A lightweight game clipping tool for Windows. Press F9 to save the last two minutes of gameplay (configurable) as a high-quality MP4 with separate desktop/game audio and microphone tracks.
 

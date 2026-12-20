@@ -329,7 +329,18 @@
   "loop-league-fight"
  ],
  "videos": [
+  "bento-square",
+  "bento-wide",
+  "exploded",
   "hero-compact",
-  "hero-wide"
+  "hero-wide",
+  "launch-film",
+  "library-compact",
+  "library-wide",
+  "tour-compact",
+  "tour-wide",
+  "trim-export-compact",
+  "trim-export-wide",
+  "vertical"
  ]
 }

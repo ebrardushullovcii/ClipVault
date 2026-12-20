@@ -139,7 +139,7 @@ try {
     $env:Path = "$($MinGW.BinDir);$env:Path"
     $env:CC = $MinGW.Gcc
     $env:CXX = $MinGW.Gxx
-    cmake .. -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=$BuildType -DCMAKE_C_COMPILER="$($MinGW.Gcc)" -DCMAKE_CXX_COMPILER="$($MinGW.Gxx)"
+    cmake .. -G "MinGW Makefiles" "-DCMAKE_BUILD_TYPE=$BuildType" -DCMAKE_C_COMPILER="$($MinGW.Gcc)" -DCMAKE_CXX_COMPILER="$($MinGW.Gxx)"
     if ($LASTEXITCODE -ne 0) {
         Write-Host "ERROR: CMake configuration failed" -ForegroundColor Red
         exit 1
@@ -178,6 +178,7 @@ foreach ($dll in $MinGWDLLs) {
 # Copy tray icon asset used by the backend
 Write-Host "`n[Copy] Copying tray icon asset..."
 $IconAssets = @(
+    @{ Source = Join-Path $ProjectRoot "64x64.png"; Destination = Join-Path $DestDir "64x64.png" },
     @{ Source = Join-Path $ProjectRoot "64x64-2.png"; Destination = Join-Path $DestDir "64x64-2.png" },
     @{ Source = Join-Path $ProjectRoot "ui/public/icons/tray.ico"; Destination = Join-Path $DestDir "tray.ico" }
 )

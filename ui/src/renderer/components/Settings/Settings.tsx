@@ -626,9 +626,9 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                 <p className="text-xs text-text-muted">
                   Records the selected monitor until a supported game opens, then follows the game
                   even when you alt-tab. Returns to the monitor when the game closes, is minimized,
-                  or cannot be captured. Your recent buffer is kept across switches, with a brief
-                  pause while the new source starts. Clips can include your desktop. All PC sound
-                  and your microphone stay on separate tracks. Use windowed or borderless games.
+                  or cannot be captured. Recording continues without a gap when it switches. Clips
+                  can include your desktop. All PC sound and your microphone stay on separate
+                  tracks. Use windowed or borderless games.
                 </p>
               )}
               {settings.video.capture_target === 'window' && (

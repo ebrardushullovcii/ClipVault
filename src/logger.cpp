@@ -1,10 +1,12 @@
 #include "logger.h"
+#include "paths.h"
 
 #include <iostream>
 #include <chrono>
 #include <iomanip>
 #include <sstream>
 #include <filesystem>
+#include <thread>
 
 namespace clipvault {
 
@@ -22,78 +24,34 @@ Logger::~Logger()
 bool Logger::initialize(const std::string& filename)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-
-    if (initialized_) {
-        return true;
-    }
-
     filename_ = filename;
-    
-    // If existing log is too large, rotate it before starting fresh
-    if (std::filesystem::exists(filename_) && 
-        std::filesystem::file_size(filename_) > MAX_LOG_SIZE) {
-        rotate_if_needed();
-    }
-
-    file_.open(filename_, std::ios::out | std::ios::trunc);
-    if (!file_.is_open()) {
-        std::cerr << "Failed to open log file: " << filename_ << std::endl;
-        return false;
-    }
-
-    initialized_ = true;
-    return true;
+    rotate();
+    return file_.is_open();
 }
 
-std::string Logger::get_rotated_filename(int index) const
+// Keeps what earlier sessions logged: that is where a crash left its traces.
+void Logger::rotate()
 {
-    if (index == 0) {
-        return filename_;
+    if (file_.is_open()) file_.close();
+    const auto backup = [this](int index) {
+        return std::filesystem::path(paths::to_wide(index ? filename_ + "." + std::to_string(index) : filename_));
+    };
+    std::error_code error;
+    std::filesystem::remove(backup(kBackups), error);
+    for (int i = kBackups - 1; i > 0; --i) std::filesystem::rename(backup(i), backup(i + 1), error);
+    // A recorder that just crashed can hold its log for a moment longer.
+    for (int attempt = 0; attempt < 40 && std::filesystem::exists(backup(0), error); ++attempt) {
+        std::filesystem::rename(backup(0), backup(1), error);
+        if (error) std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
-    return filename_ + "." + std::to_string(index);
-}
-
-void Logger::rotate_if_needed()
-{
-    // Close current file
-    if (file_.is_open()) {
-        file_.close();
-    }
-    
-    // Rotate existing backups: clipvault.log.2 -> clipvault.log.3, clipvault.log.1 -> clipvault.log.2
-    for (int i = MAX_BACKUP_FILES - 1; i > 0; --i) {
-        std::string old_name = get_rotated_filename(i);
-        std::string new_name = get_rotated_filename(i + 1);
-        
-        if (std::filesystem::exists(old_name)) {
-            if (std::filesystem::exists(new_name)) {
-                std::filesystem::remove(new_name);
-            }
-            std::filesystem::rename(old_name, new_name);
-        }
-    }
-    
-    // Move current log to .1
-    if (std::filesystem::exists(filename_)) {
-        std::string backup_name = get_rotated_filename(1);
-        if (std::filesystem::exists(backup_name)) {
-            std::filesystem::remove(backup_name);
-        }
-        std::filesystem::rename(filename_, backup_name);
-    }
-    
-    // Reopen new log file
-    file_.open(filename_, std::ios::out | std::ios::trunc);
+    file_.open(backup(0), std::ios::out | std::ios::trunc);
+    written_ = 0;
 }
 
 void Logger::shutdown()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-
-    if (file_.is_open()) {
-        file_.close();
-    }
-    initialized_ = false;
+    if (file_.is_open()) file_.close();
 }
 
 void Logger::log(LogLevel level, const char* file, int line, const std::string& message)
@@ -131,19 +89,10 @@ void Logger::log(LogLevel level, const char* file, int line, const std::string& 
 
     std::string formatted = ss.str();
 
-    // Check if log rotation is needed (check every ~100 writes to avoid overhead)
-    static int write_count = 0;
-    if (++write_count % 100 == 0 && file_.is_open()) {
-        file_.flush();
-        if (std::filesystem::file_size(filename_) > MAX_LOG_SIZE) {
-            rotate_if_needed();
-        }
-    }
-
-    // Write to file
     if (file_.is_open()) {
+        if (written_ > kMaxLogSize) rotate();
         file_ << formatted << std::endl;
-        file_.flush();
+        written_ += formatted.size() + 2;
     }
 
     // Write to console

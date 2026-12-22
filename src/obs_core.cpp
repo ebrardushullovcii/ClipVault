@@ -1,6 +1,10 @@
 #include "obs_core.h"
 #include "logger.h"
 #include "config.h"
+#include "crash_recovery.h"
+#include "obs_tuning.h"
+#include "paths.h"
+#include "window_capture.h"
 
 #include <obs.h>
 
@@ -41,6 +45,7 @@ using obs_source_deactivate_t = void(*)(obs_source_t *source);
 
 using obs_render_main_texture_t = void(*)(void);
 
+using obs_enum_encoder_types_t = bool(*)(size_t idx, const char **id);
 using obs_video_encoder_create_t = obs_encoder_t*(*)(const char *id, const char *name, obs_data_t *settings, obs_data_t *hotkey_data);
 using obs_audio_encoder_create_t = obs_encoder_t*(*)(const char *id, const char *name, obs_data_t *settings, size_t mixer_idx, obs_data_t *hotkey_data);
 using obs_encoder_release_t = void(*)(obs_encoder_t *encoder);
@@ -67,10 +72,7 @@ using obs_output_get_total_frames_t = int(*)(const obs_output_t *output);
 using obs_output_get_frames_dropped_t = int(*)(const obs_output_t *output);
 using obs_output_get_signal_handler_t = signal_handler_t*(*)(obs_output_t *output);
 using signal_handler_connect_t = void(*)(signal_handler_t *handler, const char *signal, void (*callback)(void*, calldata_t*), void *data);
-using obs_output_signal_t = void(*)(obs_output_t *output, const char *signal);
-using calldata_string_t = const char*(*)(calldata_t *data, const char *name);
 using obs_output_get_last_error_t = const char*(*)(obs_output_t *output);
-using obs_output_get_last_replay_t = const char*(*)(obs_output_t *output);
 using obs_output_can_begin_data_capture_t = bool(*)(obs_output_t *output, uint32_t flags);
 using obs_output_set_mixers_t = void(*)(obs_output_t *output, uint32_t mixers);
 
@@ -84,8 +86,6 @@ using obs_output_get_audio_encoder_t = obs_encoder_t*(*)(const obs_output_t *out
 using obs_data_get_json_t = const char*(*)(obs_data_t *data);
 
 using obs_output_get_proc_handler_t = proc_handler_t*(*)(obs_output_t *output);
-using calldata_init_t = void(*)(calldata_t *data);
-using calldata_free_t = void(*)(calldata_t *data);
 using proc_handler_call_t = bool(*)(proc_handler_t *handler, const char *name, calldata_t *data);
 
 using obs_scene_create_t = obs_scene_t*(*)(const char *name);
@@ -133,6 +133,7 @@ static obs_source_deactivate_t g_obs_source_deactivate = nullptr;
 static obs_render_main_texture_t g_obs_render_main_texture = nullptr;
 
 // Encoder function pointers
+static obs_enum_encoder_types_t g_obs_enum_encoder_types = nullptr;
 static obs_video_encoder_create_t g_obs_video_encoder_create = nullptr;
 static obs_audio_encoder_create_t g_obs_audio_encoder_create = nullptr;
 static obs_encoder_release_t g_obs_encoder_release = nullptr;
@@ -157,14 +158,12 @@ static obs_output_start_t g_obs_output_start = nullptr;
 static obs_output_stop_t g_obs_output_stop = nullptr;
 static obs_output_active_t g_obs_output_active = nullptr;
 static decltype(&obs_output_pause) g_obs_output_pause = nullptr;
+static decltype(&obs_output_force_stop) g_obs_output_force_stop = nullptr;
 static obs_output_get_total_frames_t g_obs_output_get_total_frames = nullptr;
 static obs_output_get_frames_dropped_t g_obs_output_get_frames_dropped = nullptr;
 static obs_output_get_signal_handler_t g_obs_output_get_signal_handler = nullptr;
 static signal_handler_connect_t g_signal_handler_connect = nullptr;
-static obs_output_signal_t g_obs_output_signal = nullptr;
-static calldata_string_t g_calldata_string = nullptr;
 static obs_output_get_last_error_t g_obs_output_get_last_error = nullptr;
-static obs_output_get_last_replay_t g_obs_output_get_last_replay = nullptr;
 static obs_output_can_begin_data_capture_t g_obs_output_can_begin_data_capture = nullptr;
 static obs_output_set_mixers_t g_obs_output_set_mixers = nullptr;
 
@@ -180,9 +179,10 @@ static obs_data_get_json_t g_obs_data_get_json = nullptr;
 
 // Procedure handler function pointers
 static obs_output_get_proc_handler_t g_obs_output_get_proc_handler = nullptr;
-static calldata_init_t g_calldata_init = nullptr;
-static calldata_free_t g_calldata_free = nullptr;
 static proc_handler_call_t g_proc_handler_call = nullptr;
+static decltype(&calldata_get_string) g_calldata_get_string = nullptr;
+static decltype(&bfree) g_bfree = nullptr;
+static decltype(&obs_output_update) g_obs_output_update = nullptr;
 
 // Scene function pointers
 static obs_scene_create_t g_obs_scene_create = nullptr;
@@ -193,6 +193,9 @@ static decltype(&obs_sceneitem_set_bounds_type) g_obs_sceneitem_set_bounds_type 
 static decltype(&obs_sceneitem_set_bounds) g_obs_sceneitem_set_bounds = nullptr;
 static decltype(&obs_sceneitem_set_alignment) g_obs_sceneitem_set_alignment = nullptr;
 static decltype(&obs_sceneitem_set_pos) g_obs_sceneitem_set_pos = nullptr;
+static decltype(&obs_sceneitem_set_visible) g_obs_sceneitem_set_visible = nullptr;
+static decltype(&obs_sceneitem_set_scale_filter) g_obs_sceneitem_set_scale_filter = nullptr;
+static decltype(&obs_sceneitem_remove) g_obs_sceneitem_remove = nullptr;
 
 OBSCore& OBSCore::instance()
 {
@@ -203,6 +206,19 @@ OBSCore& OBSCore::instance()
 OBSCore::~OBSCore()
 {
     shutdown();
+}
+
+// OBS knows the GPU, driver, displays and why something failed. Without this in
+// our log a problem on someone else's PC is guesswork.
+static void log_obs_message(int level, const char* format, va_list arguments, void*)
+{
+    if (level > LOG_INFO) return;
+    char text[4096];
+    std::vsnprintf(text, sizeof(text), format, arguments);
+    const std::string message = std::string("[OBS] ") + text;
+    if (level <= LOG_ERROR) LOG_ERROR(message);
+    else if (level <= LOG_WARNING) LOG_WARNING(message);
+    else LOG_INFO(message);
 }
 
 static bool load_obs_functions()
@@ -270,6 +286,7 @@ static bool load_obs_functions()
     }
 
     // Encoder functions
+    g_obs_enum_encoder_types = (obs_enum_encoder_types_t)GetProcAddress(g_obs_module, "obs_enum_encoder_types");
     g_obs_video_encoder_create = (obs_video_encoder_create_t)GetProcAddress(g_obs_module, "obs_video_encoder_create");
     g_obs_audio_encoder_create = (obs_audio_encoder_create_t)GetProcAddress(g_obs_module, "obs_audio_encoder_create");
     g_obs_encoder_release = (obs_encoder_release_t)GetProcAddress(g_obs_module, "obs_encoder_release");
@@ -303,10 +320,7 @@ static bool load_obs_functions()
     g_obs_output_get_frames_dropped = (obs_output_get_frames_dropped_t)GetProcAddress(g_obs_module, "obs_output_get_frames_dropped");
     g_obs_output_get_signal_handler = (obs_output_get_signal_handler_t)GetProcAddress(g_obs_module, "obs_output_get_signal_handler");
     g_signal_handler_connect = (signal_handler_connect_t)GetProcAddress(g_obs_module, "signal_handler_connect");
-    g_obs_output_signal = (obs_output_signal_t)GetProcAddress(g_obs_module, "obs_output_signal");
-    g_calldata_string = (calldata_string_t)GetProcAddress(g_obs_module, "calldata_string");
     g_obs_output_get_last_error = (obs_output_get_last_error_t)GetProcAddress(g_obs_module, "obs_output_get_last_error");
-    g_obs_output_get_last_replay = (obs_output_get_last_replay_t)GetProcAddress(g_obs_module, "obs_output_get_last_replay");
     g_obs_output_can_begin_data_capture = (obs_output_can_begin_data_capture_t)GetProcAddress(g_obs_module, "obs_output_can_begin_data_capture");
     g_obs_output_set_mixers = (obs_output_set_mixers_t)GetProcAddress(g_obs_module, "obs_output_set_mixers");
 
@@ -322,9 +336,10 @@ static bool load_obs_functions()
 
     // Procedure handler functions (for replay buffer save)
     g_obs_output_get_proc_handler = (obs_output_get_proc_handler_t)GetProcAddress(g_obs_module, "obs_output_get_proc_handler");
-    g_calldata_init = (calldata_init_t)GetProcAddress(g_obs_module, "calldata_init");
-    g_calldata_free = (calldata_free_t)GetProcAddress(g_obs_module, "calldata_free");
     g_proc_handler_call = (proc_handler_call_t)GetProcAddress(g_obs_module, "proc_handler_call");
+    g_calldata_get_string = reinterpret_cast<decltype(g_calldata_get_string)>(GetProcAddress(g_obs_module, "calldata_get_string"));
+    g_bfree = reinterpret_cast<decltype(g_bfree)>(GetProcAddress(g_obs_module, "bfree"));
+    g_obs_output_update = reinterpret_cast<decltype(g_obs_output_update)>(GetProcAddress(g_obs_module, "obs_output_update"));
 
     // Scene functions (needed for video rendering pipeline)
     g_obs_scene_create = (obs_scene_create_t)GetProcAddress(g_obs_module, "obs_scene_create");
@@ -332,20 +347,26 @@ static bool load_obs_functions()
     g_obs_scene_get_source = (obs_scene_get_source_t)GetProcAddress(g_obs_module, "obs_scene_get_source");
     g_obs_scene_add = (obs_scene_add_t)GetProcAddress(g_obs_module, "obs_scene_add");
     g_obs_output_pause = reinterpret_cast<decltype(g_obs_output_pause)>(GetProcAddress(g_obs_module, "obs_output_pause"));
+    g_obs_output_force_stop = reinterpret_cast<decltype(g_obs_output_force_stop)>(GetProcAddress(g_obs_module, "obs_output_force_stop"));
     g_obs_sceneitem_set_bounds_type = reinterpret_cast<decltype(g_obs_sceneitem_set_bounds_type)>(GetProcAddress(g_obs_module, "obs_sceneitem_set_bounds_type"));
     g_obs_sceneitem_set_bounds = reinterpret_cast<decltype(g_obs_sceneitem_set_bounds)>(GetProcAddress(g_obs_module, "obs_sceneitem_set_bounds"));
     g_obs_sceneitem_set_alignment = reinterpret_cast<decltype(g_obs_sceneitem_set_alignment)>(GetProcAddress(g_obs_module, "obs_sceneitem_set_alignment"));
     g_obs_sceneitem_set_pos = reinterpret_cast<decltype(g_obs_sceneitem_set_pos)>(GetProcAddress(g_obs_module, "obs_sceneitem_set_pos"));
+    g_obs_sceneitem_set_visible = reinterpret_cast<decltype(g_obs_sceneitem_set_visible)>(GetProcAddress(g_obs_module, "obs_sceneitem_set_visible"));
+    g_obs_sceneitem_set_scale_filter = reinterpret_cast<decltype(g_obs_sceneitem_set_scale_filter)>(GetProcAddress(g_obs_module, "obs_sceneitem_set_scale_filter"));
+    g_obs_sceneitem_remove = reinterpret_cast<decltype(g_obs_sceneitem_remove)>(GetProcAddress(g_obs_module, "obs_sceneitem_remove"));
 
     if (!g_obs_output_create || !g_obs_output_release || !g_obs_output_start ||
-        !g_obs_output_stop || !g_obs_output_active || !g_obs_output_pause) {
+        !g_obs_output_stop || !g_obs_output_active || !g_obs_output_pause || !g_obs_output_update ||
+        !g_obs_output_get_proc_handler || !g_proc_handler_call || !g_calldata_get_string || !g_bfree) {
         LOG_ERROR("Failed to load output OBS functions");
         return false;
     }
 
     // Scene functions are critical - fail if not found
     if (!g_obs_scene_create || !g_obs_scene_release || !g_obs_scene_get_source || !g_obs_scene_add ||
-        !g_obs_sceneitem_set_bounds_type || !g_obs_sceneitem_set_bounds || !g_obs_sceneitem_set_alignment || !g_obs_sceneitem_set_pos) {
+        !g_obs_sceneitem_set_bounds_type || !g_obs_sceneitem_set_bounds || !g_obs_sceneitem_set_alignment || !g_obs_sceneitem_set_pos ||
+        !g_obs_sceneitem_set_visible || !g_obs_sceneitem_set_scale_filter || !g_obs_sceneitem_remove) {
         LOG_ERROR("Failed to load scene OBS functions");
         return false;
     }
@@ -435,7 +456,7 @@ bool OBSCore::initialize(const std::string& exe_dir)
     std::string obs_dll_path = exe_dir + "\\obs.dll";
     LOG_INFO("    Path: " + obs_dll_path);
 
-    g_obs_module = LoadLibraryA(obs_dll_path.c_str());
+    g_obs_module = LoadLibraryW(paths::to_wide(obs_dll_path).c_str());
     if (!g_obs_module) {
         DWORD error = GetLastError();
         last_error_ = "Failed to load obs.dll (error code: " + std::to_string(error) + ")";
@@ -452,10 +473,21 @@ bool OBSCore::initialize(const std::string& exe_dir)
         return false;
     }
     LOG_INFO("    OBS functions loaded");
+    use_timer_for_frame_pacing(g_obs_module);
+    cover_obs_crashes(g_obs_module);
+    using SetLogHandler = decltype(&base_set_log_handler);
+    if (const auto set_log_handler = reinterpret_cast<SetLogHandler>(GetProcAddress(g_obs_module, "base_set_log_handler"))) {
+        set_log_handler(log_obs_message, nullptr);
+    }
+    fix_nvenc_teardown(exe_dir);
+    if (!recent_crashes()) use_single_threaded_drivers(exe_dir);
 
-    // Step 1: Start OBS
+    // Step 1: Start OBS. Plugins keep their files in the folder given here;
+    // without one they create it in whatever folder we were started from.
     LOG_INFO("  Step 1: obs_startup()");
-    if (!g_obs_startup("en-US", nullptr, nullptr)) {
+    const std::string plugin_config = paths::local_dir() + "\\obs";
+    paths::ensure_directory(plugin_config);
+    if (!g_obs_startup("en-US", plugin_config.c_str(), nullptr)) {
         last_error_ = "obs_startup() failed";
         LOG_ERROR(last_error_);
         FreeLibrary(g_obs_module);
@@ -549,6 +581,8 @@ bool OBSCore::initialize(const std::string& exe_dir)
     LOG_INFO("  Step 6: Loading modules with graphics and audio initialized");
     g_obs_load_all_modules();
     g_obs_post_load_modules();
+    use_fast_aac_encoder();
+    register_window_capture(g_obs_module);
 
     initialized_ = true;
     LOG_INFO("OBS initialized successfully!");
@@ -689,6 +723,37 @@ void render_main_texture()
 }
 
 // Encoder functions
+std::vector<std::string> registered_encoders()
+{
+    std::vector<std::string> ids;
+    const char* id = nullptr;
+    for (size_t i = 0; g_obs_enum_encoder_types && g_obs_enum_encoder_types(i, &id); ++i) {
+        ids.emplace_back(id);
+    }
+    return ids;
+}
+
+uint32_t graphics_vendor_id()
+{
+    if (!g_obs_enter_graphics || !g_obs_leave_graphics || !g_gs_get_device_obj) return 0;
+
+    DXGI_ADAPTER_DESC desc = {};
+    IDXGIDevice* dxgi_device = nullptr;
+    IDXGIAdapter* adapter = nullptr;
+
+    g_obs_enter_graphics();
+    IUnknown* device = static_cast<IUnknown*>(g_gs_get_device_obj());
+    if (device && SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_device)))) {
+        if (SUCCEEDED(dxgi_device->GetAdapter(&adapter))) {
+            adapter->GetDesc(&desc);
+            adapter->Release();
+        }
+        dxgi_device->Release();
+    }
+    g_obs_leave_graphics();
+    return desc.VendorId;
+}
+
 obs_encoder_t* video_encoder_create(const char* id, const char* name, obs_data_t* settings, obs_data_t* hotkey_data)
 {
     return g_obs_video_encoder_create ? g_obs_video_encoder_create(id, name, settings, hotkey_data) : nullptr;
@@ -795,6 +860,11 @@ void output_stop(obs_output_t* output)
     if (g_obs_output_stop && output) g_obs_output_stop(output);
 }
 
+void output_force_stop(obs_output_t* output)
+{
+    if (g_obs_output_force_stop && output) g_obs_output_force_stop(output);
+}
+
 bool output_active(obs_output_t* output)
 {
     return g_obs_output_active && output ? g_obs_output_active(output) : false;
@@ -820,24 +890,9 @@ void signal_handler_connect(signal_handler_t* handler, const char* signal, void 
     if (g_signal_handler_connect && handler) g_signal_handler_connect(handler, signal, callback, data);
 }
 
-void output_signal(obs_output_t* output, const char* signal)
-{
-    if (g_obs_output_signal && output) g_obs_output_signal(output, signal);
-}
-
-const char* calldata_string(calldata_t* data, const char* name)
-{
-    return g_calldata_string && data ? g_calldata_string(data, name) : nullptr;
-}
-
 const char* output_get_last_error(obs_output_t* output)
 {
     return g_obs_output_get_last_error && output ? g_obs_output_get_last_error(output) : nullptr;
-}
-
-const char* output_get_last_replay(obs_output_t* output)
-{
-    return g_obs_output_get_last_replay && output ? g_obs_output_get_last_replay(output) : nullptr;
 }
 
 bool output_can_begin_data_capture(obs_output_t* output, uint32_t flags)
@@ -947,25 +1002,29 @@ void debug_log_encoder_state(obs_encoder_t* encoder, const char* label)
     LOG_INFO(std::string("  Active: ") + (active ? "yes" : "no"));
 }
 
-// Procedure handler functions (for replay buffer save)
-proc_handler_t* output_get_proc_handler(obs_output_t* output)
+bool replay_save(obs_output_t* output)
 {
-    return g_obs_output_get_proc_handler && output ? g_obs_output_get_proc_handler(output) : nullptr;
+    calldata_t none = {};
+    return output && g_proc_handler_call(g_obs_output_get_proc_handler(output), "save", &none);
 }
 
-void calldata_init(calldata_t* data)
+std::string replay_last_path(obs_output_t* output)
 {
-    if (g_calldata_init && data) g_calldata_init(data);
+    std::string path;
+    calldata_t result = {};
+    const char* value = nullptr;
+    if (output && g_proc_handler_call(g_obs_output_get_proc_handler(output), "get_last_replay", &result) &&
+        g_calldata_get_string(&result, "path", &value) && value) path = value;
+    if (result.stack) g_bfree(result.stack);
+    return path;
 }
 
-void calldata_free(calldata_t* data)
+void replay_set_directory(obs_output_t* output, const std::string& directory)
 {
-    if (g_calldata_free && data) g_calldata_free(data);
-}
-
-bool proc_handler_call(proc_handler_t* handler, const char* name, calldata_t* data)
-{
-    return g_proc_handler_call && handler ? g_proc_handler_call(handler, name, data) : false;
+    obs_data_t* settings = data_create();
+    data_set_string(settings, "directory", directory.c_str());
+    if (output && settings) g_obs_output_update(output, settings);
+    data_release(settings);
 }
 
 // Scene functions (needed for video rendering pipeline)
@@ -997,6 +1056,21 @@ void scene_fit_item(obs_sceneitem_t* item, uint32_t width, uint32_t height)
     g_obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_SCALE_INNER);
     g_obs_sceneitem_set_bounds(item, &bounds);
     g_obs_sceneitem_set_pos(item, &center);
+}
+
+void scene_item_set_visible(obs_sceneitem_t* item, bool visible)
+{
+    if (item) g_obs_sceneitem_set_visible(item, visible);
+}
+
+void scene_item_set_scaled(obs_sceneitem_t* item, bool scaled)
+{
+    if (item) g_obs_sceneitem_set_scale_filter(item, scaled ? OBS_SCALE_BICUBIC : OBS_SCALE_DISABLE);
+}
+
+void scene_item_remove(obs_sceneitem_t* item)
+{
+    if (item) g_obs_sceneitem_remove(item);
 }
 
 bool output_pause(obs_output_t* output, bool pause)

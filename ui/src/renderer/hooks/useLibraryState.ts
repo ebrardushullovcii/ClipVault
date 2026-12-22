@@ -13,6 +13,7 @@ interface LibraryState {
 }
 
 const STORAGE_KEY = 'clipvault_library_state'
+const SCROLL_SAVE_DELAY_MS = 250
 
 const parseStoredState = (raw: string): Partial<LibraryState> => {
   try {
@@ -65,6 +66,11 @@ export const useLibraryState = () => {
 
   const [isRestored, setIsRestored] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
+  // Kept out of state: scrolling must not render the library or write to storage on every event.
+  const scrollPositionRef = useRef(0)
+  const scrollSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const latestStateRef = useRef(state)
+  latestStateRef.current = state
 
   // Load state from localStorage on mount
   useEffect(() => {
@@ -72,6 +78,7 @@ export const useLibraryState = () => {
       const saved = localStorage.getItem(STORAGE_KEY)
       if (saved) {
         const parsed = parseStoredState(saved)
+        scrollPositionRef.current = parsed.scrollPosition ?? 0
         setState(prev => ({
           ...prev,
           ...parsed,
@@ -110,7 +117,7 @@ export const useLibraryState = () => {
   // Save state to localStorage
   const saveState = useCallback((newState: Partial<LibraryState>) => {
     setState(prev => {
-      const updated = { ...prev, ...newState }
+      const updated = { ...prev, ...newState, scrollPosition: scrollPositionRef.current }
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(updated))
       } catch (error) {
@@ -120,21 +127,35 @@ export const useLibraryState = () => {
     })
   }, [])
 
-  // Save scroll position
-  const saveScrollPosition = useCallback(() => {
-    if (scrollRef.current) {
-      const scrollPos = scrollRef.current.scrollTop
-      setState(prev => {
-        const updated = { ...prev, scrollPosition: scrollPos }
-        try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(updated))
-        } catch (error) {
-          console.error('[LibraryState] Failed to save scroll position:', error)
-        }
-        return updated
-      })
+  const flushScrollPosition = useCallback(() => {
+    if (!scrollSaveTimerRef.current) return
+    clearTimeout(scrollSaveTimerRef.current)
+    scrollSaveTimerRef.current = null
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({ ...latestStateRef.current, scrollPosition: scrollPositionRef.current })
+      )
+    } catch (error) {
+      console.error('[LibraryState] Failed to save scroll position:', error)
     }
   }, [])
+
+  // Save scroll position once scrolling pauses, or when the page is reloaded before that
+  const saveScrollPosition = useCallback(() => {
+    if (!scrollRef.current) return
+    scrollPositionRef.current = scrollRef.current.scrollTop
+    if (scrollSaveTimerRef.current) clearTimeout(scrollSaveTimerRef.current)
+    scrollSaveTimerRef.current = setTimeout(flushScrollPosition, SCROLL_SAVE_DELAY_MS)
+  }, [flushScrollPosition])
+
+  useEffect(() => {
+    window.addEventListener('pagehide', flushScrollPosition)
+    return () => {
+      window.removeEventListener('pagehide', flushScrollPosition)
+      flushScrollPosition()
+    }
+  }, [flushScrollPosition])
 
   // Update individual state values
   const setSearchQuery = useCallback(

@@ -1,6 +1,6 @@
 {
   "name": "clipvault-ui",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "ClipVault Editor UI - Modern video clip library and editor",
   "main": "dist/main/main.js",
   "author": "ClipVault Team",
@@ -24,7 +24,6 @@
     "test:ui": "npm run lint && npm run typecheck && npm run format:check"
   },
   "dependencies": {
-    "chokidar": "^4.0.3",
     "fluent-ffmpeg": "^2.1.2",
     "zustand": "^4.4.7"
   },
@@ -63,6 +62,7 @@
     "directories": {
       "output": "release"
     },
+    "beforePack": "build/beforePack.cjs",
     "afterPack": "build/afterPack.cjs",
     "files": [
       "dist/**/*",
@@ -70,13 +70,12 @@
     ],
     "extraResources": [
       {
-        "from": "../bin",
-        "to": "bin",
-        "filter": [
-          "**/*",
-          "!clipvault.log",
-          "!test_*.txt"
-        ]
+        "from": "../.cache/package-stage/bin",
+        "to": "bin"
+      },
+      {
+        "from": "../.cache/package-stage/licenses",
+        "to": "licenses"
       },
       {
         "from": "../64x64.png",

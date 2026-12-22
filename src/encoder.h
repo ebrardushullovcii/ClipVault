@@ -2,16 +2,10 @@
 
 #include <string>
 #include <vector>
+#include "encoder_select.h"
 #include "obs_core.h"  // For obs_encoder_t and obs_data_t
 
 namespace clipvault {
-
-// Quality preset mappings
-struct QualityMapping {
-    int cqp;      // NVENC CQP value (lower = better quality, 15-51)
-    int crf;      // x264 CRF value (lower = better quality, 0-51)
-    const char* x264_preset;   // preset name for x264
-};
 
 class EncoderManager {
 public:
@@ -35,15 +29,9 @@ public:
     // Get encoder name (for logging)
     const std::string& encoder_name() const { return encoder_name_; }
 
-    // Fallback to x264 if NVENC fails (returns true if switched)
-    bool fallback_to_x264();
-
-    // Try the next NVENC encoder when current one fails at runtime
-    // Returns true if successfully switched to a different NVENC encoder
-    bool try_next_nvenc_encoder();
-
-    // Check if current encoder is NVENC (not x264)
-    bool is_using_nvenc() const;
+    // Replace an encoder that failed to start with the next one for this PC.
+    // Returns false once x264, the last one, has been used.
+    bool try_next_encoder();
 
 private:
     EncoderManager() = default;
@@ -53,12 +41,8 @@ private:
     EncoderManager& operator=(const EncoderManager&) = delete;
 
     bool create_video_encoder();
+    bool create_next_encoder();
     bool create_audio_encoders();
-    static obs_data_t* create_nvenc_settings(
-        const char* encoder_id,
-        const QualityMapping& quality,
-        const std::string& nvenc_preset,
-        bool adaptive_quantization);
 
     obs_encoder_t* video_encoder_ = nullptr;
     std::vector<obs_encoder_t*> audio_encoders_; // Contiguous mixer indices 0..(N-1), up to 6
@@ -66,7 +50,8 @@ private:
     bool initialized_ = false;
     std::string last_error_;
     std::string encoder_name_;
-    int current_nvenc_index_ = -1;  // Tracks which NVENC encoder we're using
+    std::vector<EncoderCandidate> candidates_; // Best first, x264 last
+    size_t next_candidate_ = 0;
 };
 
 } // namespace clipvault

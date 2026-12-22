@@ -180,6 +180,7 @@ private:
 // Mitigate Windows/OBS #8064 long-session crackling by recycling loopback clients
 // during natural silence gaps after 30 minutes of uptime.
 constexpr uint64_t kRecycleMinUptimeMs = 30ULL * 60ULL * 1000ULL;
+constexpr uint64_t kOldestPacketNs = 300000000ULL;
 constexpr uint64_t kRecycleSilenceGapMs = 3000ULL;
 constexpr uint32_t kMaxConsecutiveTimestampErrors = 8;
 constexpr float kSilencePeakThreshold = 0.0005f; // ~ -66 dBFS
@@ -420,13 +421,16 @@ void ProcessLoopbackStream::capture_thread_main()
         const uint64_t session_start_ms = GetTickCount64();
         uint64_t silence_start_ms = 0;
         uint32_t consecutive_ts_errors = 0;
+        uint64_t last_ts_ns = 0;
+        bool reported_bad_time = false;
         bool need_reconnect = false;
 
         HANDLE wait_handles[3] = {stop_event_, receive_event, proc_handle};
         const DWORD handle_count = proc_handle ? 3 : 2;
 
         while (running_.load() && !need_reconnect) {
-            const DWORD wait = WaitForMultipleObjects(handle_count, wait_handles, FALSE, 10);
+            // The event drives this. The timeout only covers a missed signal.
+            const DWORD wait = WaitForMultipleObjects(handle_count, wait_handles, FALSE, 200);
             if (wait == WAIT_OBJECT_0) {
                 break;
             }
@@ -495,7 +499,19 @@ void ProcessLoopbackStream::capture_thread_main()
                     ts_ns = now_ns > dur_ns ? (now_ns - dur_ns) : now_ns;
                 }
 
-                if (callback_ && frames > 0) {
+                // Packets can carry a time that stands still or lies far back, for
+                // example before an app has played anything. OBS would delay every
+                // track by up to a second to wait for them, so leave them out.
+                const uint64_t now_ns = qpc_now_ns();
+                const bool usable = ts_ns > last_ts_ns && ts_ns + kOldestPacketNs > now_ns;
+                if (!usable && !reported_bad_time) {
+                    reported_bad_time = true;
+                    LOG_WARNING("[APP_AUDIO] PID " + std::to_string(target_pid_) + ": skipping sound with a wrong time (" +
+                        std::to_string((static_cast<int64_t>(now_ns) - static_cast<int64_t>(ts_ns)) / 1000000) + " ms old, " +
+                        (ts_ns > last_ts_ns ? "late" : "standing still") + ")");
+                }
+                last_ts_ns = std::max(last_ts_ns, ts_ns);
+                if (callback_ && frames > 0 && usable) {
                     callback_(samples, frames, ts_ns, packet_silent, flags);
                 }
 

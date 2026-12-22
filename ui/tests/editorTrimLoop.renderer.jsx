@@ -33,7 +33,8 @@ async function mount(savedTrim) {
   const clip = {
     id: crypto.randomUUID(),
     filename: 'fixture.mp4',
-    path: 'fixture.mp4',
+    // The page sits next to the fixture, so the editor loads it from disk as it does for real clips.
+    path: decodeURIComponent(new URL('fixture.mp4', location.href).pathname.slice(1)),
     modifiedAt: 'fixture',
     metadata: savedTrim ? { trim: savedTrim } : null,
   }

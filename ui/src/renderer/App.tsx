@@ -378,6 +378,9 @@ function App() {
           width: '100%',
           visibility:
             showEditor || currentView === 'settings' || showFirstRun ? 'hidden' : 'visible',
+          // Covered up, it would still be walked for every repaint of the editor's clock.
+          contentVisibility:
+            showEditor || currentView === 'settings' || showFirstRun ? 'hidden' : 'visible',
         }}
       >
         <Library
@@ -388,6 +391,7 @@ function App() {
           hoverPreviewEnabled={
             appSettings !== null && appSettings.ui?.library_hover_preview !== false
           }
+          saveHotkey={appSettings?.hotkey?.save_clip}
           exportDefaults={{
             codec: appSettings?.export?.codec ?? 'av1',
             targetSizeMB: appSettings?.export?.target_size_mb ?? 10,

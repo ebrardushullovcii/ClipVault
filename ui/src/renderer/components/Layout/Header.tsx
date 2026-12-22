@@ -1,5 +1,6 @@
 import { Settings, FolderOpen, Library, RotateCcw, ArrowLeft, ArrowRight } from 'lucide-react'
 import { APP_VERSION } from '../../../constants/version'
+import { RecorderStatus } from './RecorderStatus'
 
 interface HeaderProps {
   currentView: 'library' | 'editor' | 'settings'
@@ -48,6 +49,7 @@ export const Header: React.FC<HeaderProps> = ({
         <span className="rounded bg-background-tertiary px-2 py-1 text-xs text-text-muted">
           v{APP_VERSION}
         </span>
+        <RecorderStatus />
       </div>
 
       <div className="flex items-center gap-2">
@@ -56,7 +58,7 @@ export const Header: React.FC<HeaderProps> = ({
           <button
             onClick={onGoBack}
             disabled={!canGoBack}
-            className="btn-secondary p-2 disabled:cursor-not-allowed disabled:opacity-30"
+            className="btn-secondary flex h-9 w-9 items-center justify-center p-0 disabled:opacity-30"
             title="Go Back (Alt+Left or Mouse Back)"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -64,14 +66,14 @@ export const Header: React.FC<HeaderProps> = ({
           <button
             onClick={onGoForward}
             disabled={!canGoForward}
-            className="btn-secondary p-2 disabled:cursor-not-allowed disabled:opacity-30"
+            className="btn-secondary flex h-9 w-9 items-center justify-center p-0 disabled:opacity-30"
             title="Go Forward (Alt+Right or Mouse Forward)"
           >
             <ArrowRight className="h-4 w-4" />
           </button>
           <button
             onClick={handleRefresh}
-            className="btn-secondary p-2"
+            className="btn-secondary flex h-9 w-9 items-center justify-center p-0"
             title="Refresh (F5 or Ctrl+R)"
           >
             <RotateCcw className="h-4 w-4" />
@@ -96,7 +98,12 @@ export const Header: React.FC<HeaderProps> = ({
           <FolderOpen className="h-4 w-4" />
           Open Folder
         </button>
-        <button onClick={onOpenSettings} className="btn-secondary p-2" aria-label="Settings">
+        <button
+          onClick={onOpenSettings}
+          className="btn-secondary flex h-9 w-9 items-center justify-center p-0"
+          aria-label="Settings"
+          title="Settings"
+        >
           <Settings className="h-4 w-4" />
         </button>
       </div>

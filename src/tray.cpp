@@ -1,43 +1,47 @@
-#include <windows.h>
-#include <objidl.h>
-#include <gdiplus.h>
-#pragma comment(lib, "gdiplus.lib")
-
 #include "tray.h"
 #include "logger.h"
-#include "hotkey.h"
-#include "config.h"
+#include "paths.h"
 
-#include <shellapi.h>
-#include <shlwapi.h>
-
-// Helper to get executable directory
-static std::string get_exe_directory()
-{
-    char path[MAX_PATH];
-    if (GetModuleFileNameA(nullptr, path, MAX_PATH) > 0) {
-        PathRemoveFileSpecA(path);
-        return std::string(path);
-    }
-    return ".";
-}
+#include <cwchar>
 
 namespace clipvault {
+namespace {
 
-// Helper function to load PNG as icon
-static HICON LoadPngIcon(const std::string& path)
+constexpr wchar_t kWindowClass[] = L"ClipVaultRecorder";
+constexpr UINT kTrayMessage = WM_APP + 100;
+constexpr UINT kIconId = 1;
+constexpr UINT_PTR kRetryIconTimer = 0x1C0;
+
+enum MenuItem : UINT { kMenuSave = 1, kMenuOpen, kMenuFolder, kMenuHide, kMenuExit };
+
+// Let the tray menu follow the Windows dark theme, like other modern apps.
+void allow_dark_menus()
 {
-    // Load PNG file using GDI+
-    Gdiplus::Bitmap* bitmap = Gdiplus::Bitmap::FromFile(std::wstring(path.begin(), path.end()).c_str());
-    if (!bitmap) {
-        return nullptr;
+    const HMODULE theme = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!theme) return;
+    using SetPreferredAppMode = int(WINAPI*)(int);
+    using FlushMenuThemes = void(WINAPI*)();
+    // Exported by ordinal only since Windows 10 1903, which is when dark menus appeared.
+    const auto set_mode = reinterpret_cast<SetPreferredAppMode>(reinterpret_cast<void*>(GetProcAddress(theme, MAKEINTRESOURCEA(135))));
+    const auto flush = reinterpret_cast<FlushMenuThemes>(reinterpret_cast<void*>(GetProcAddress(theme, MAKEINTRESOURCEA(136))));
+    OSVERSIONINFOEXW version{};
+    version.dwOSVersionInfoSize = sizeof(version);
+    version.dwBuildNumber = 18362;
+    const bool supported = VerifyVersionInfoW(&version, VER_BUILDNUMBER,
+        VerSetConditionMask(0, VER_BUILDNUMBER, VER_GREATER_EQUAL)) != 0;
+    if (supported && set_mode && flush) {
+        set_mode(1); // AllowDark
+        flush();
     }
-
-    HICON hIcon = nullptr;
-    bitmap->GetHICON(&hIcon);
-    delete bitmap;
-    return hIcon;
 }
+
+template <size_t N>
+void copy_text(wchar_t (&target)[N], const std::wstring& text)
+{
+    wcsncpy_s(target, text.c_str(), _TRUNCATE);
+}
+
+} // namespace
 
 SystemTray& SystemTray::instance()
 {
@@ -50,330 +54,166 @@ SystemTray::~SystemTray()
     shutdown();
 }
 
-void SystemTray::refresh_app_state()
+bool SystemTray::initialize(HINSTANCE instance, bool show_icon)
 {
-    // Keep the last known app state until a real detection path is added.
-}
+    if (window_) return true;
 
-void SystemTray::set_app_running(bool app_running)
-{
-    app_running_ = app_running;
-
-    if (initialized_) {
-        rebuild_menu();
-    }
-}
-
-void SystemTray::hide_icon()
-{
-    if (!initialized_ || !icon_visible_) {
-        return;
-    }
-
-    if (!Shell_NotifyIconA(NIM_DELETE, &nid_)) {
-        LOG_WARNING("Failed to delete tray icon");
-        return;
-    }
-
-    icon_visible_ = false;
-}
-
-void SystemTray::rebuild_menu()
-{
-    if (menu_) {
-        DestroyMenu(menu_);
-        menu_ = nullptr;
-    }
-
-    const char* app_status = app_running_ ? "App: Running" : "App: Exited";
-
-    menu_ = CreatePopupMenu();
-    AppendMenuA(menu_, MF_STRING | MF_GRAYED, MENU_STATUS_APP, app_status);
-    AppendMenuA(menu_, MF_STRING | MF_GRAYED, MENU_STATUS_SERVICE, "Service: Running");
-    AppendMenuA(menu_, MF_SEPARATOR, 0, nullptr);
-    AppendMenuA(menu_, MF_STRING, MENU_OPEN, "Open ClipVault");
-    AppendMenuA(menu_, MF_STRING | MF_GRAYED, MENU_START_SERVICE, "Start Service");
-    AppendMenuA(menu_, MF_STRING, MENU_OPEN_FOLDER, "Open Clips Folder");
-    AppendMenuA(menu_, MF_SEPARATOR, 0, nullptr);
-    AppendMenuA(menu_, MF_STRING, MENU_EXIT_SERVICE, "Exit Service");
-    AppendMenuA(menu_, MF_STRING, MENU_HIDE_TRAY_ICON, "Hide Tray Icon");
-
-    snprintf(nid_.szTip, sizeof(nid_.szTip), "ClipVault\n%s\nService: Running", app_status);
-    if (icon_visible_) {
-        Shell_NotifyIconA(NIM_MODIFY, &nid_);
-    }
-}
-
-bool SystemTray::initialize(HINSTANCE hInstance)
-{
-    if (initialized_) {
-        return true;
-    }
-
-    LOG_INFO("Initializing system tray...");
-
-    // Initialize GDI+
-    Gdiplus::GdiplusStartupInput input;
-    Gdiplus::GdiplusStartupOutput output;
-    Gdiplus::GdiplusStartup(&gdiplus_token_, &input, &output);
-
-    // Register window class
-    WNDCLASSEXA wc = {};
-    wc.cbSize = sizeof(WNDCLASSEXA);
-    wc.lpfnWndProc = WindowProc;
-    wc.hInstance = hInstance;
-    wc.lpszClassName = "ClipVaultTrayClass";
-
-    if (!RegisterClassExA(&wc)) {
-        LOG_ERROR("Failed to register window class");
+    // Explorer announces a new taskbar to top-level windows only, so this one is
+    // hidden rather than message-only.
+    taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
+    WNDCLASSW window_class{};
+    window_class.lpfnWndProc = window_proc;
+    window_class.hInstance = instance;
+    window_class.lpszClassName = kWindowClass;
+    RegisterClassW(&window_class);
+    window_ = CreateWindowExW(WS_EX_TOOLWINDOW, kWindowClass, L"ClipVault", WS_POPUP,
+        0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
+    if (!window_) {
+        LOG_ERROR("Could not create the recorder window: " + std::to_string(GetLastError()));
         return false;
     }
 
-    // Create hidden message-only window
-    hwnd_ = CreateWindowExA(
-        0,
-        "ClipVaultTrayClass",
-        "ClipVault",
-        0,
-        0, 0, 0, 0,
-        HWND_MESSAGE,  // Message-only window
-        nullptr,
-        hInstance,
-        nullptr
-    );
-
-    if (!hwnd_) {
-        LOG_ERROR("Failed to create window");
-        return false;
+    wants_icon_ = show_icon;
+    if (show_icon) {
+        allow_dark_menus();
+        const UINT dpi = GetDpiForWindow(window_);
+        icon_ = static_cast<HICON>(LoadImageW(nullptr, paths::to_wide(paths::exe_dir() + "\\tray.ico").c_str(), IMAGE_ICON,
+            GetSystemMetricsForDpi(SM_CXSMICON, dpi), GetSystemMetricsForDpi(SM_CYSMICON, dpi), LR_LOADFROMFILE));
+        if (!icon_) LOG_WARNING("Could not load tray.ico: " + std::to_string(GetLastError()));
+        add_icon();
     }
-
-    // Store instance pointer for window proc
-    SetWindowLongPtrA(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-
-    // Initialize hotkey manager with tray window handle
-    // Read hotkey from config, default to F9
-    std::string hotkey_key = "F9";
-    const auto& config = ConfigManager::instance();
-    if (config.hotkey().save_clip.empty() == false) {
-        hotkey_key = config.hotkey().save_clip;
-    }
-    HotkeyManager::instance().initialize(hotkey_key, hwnd_);
-
-    // Setup tray icon
-    nid_.cbSize = sizeof(NOTIFYICONDATAA);
-    nid_.hWnd = hwnd_;
-    nid_.uID = 1;
-    nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    nid_.uCallbackMessage = WM_TRAYICON;
-
-    // Use the tray ICO's exact-size image for this Windows display scale.
-    std::string exe_dir = get_exe_directory();
-    std::string icon_path = exe_dir + "\\tray.ico";
-    LOG_INFO("Loading tray icon from: " + icon_path);
-    hIcon_ = static_cast<HICON>(LoadImageA(nullptr, icon_path.c_str(), IMAGE_ICON,
-        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_LOADFROMFILE));
-    if (!hIcon_) {
-        LOG_WARNING("Failed to load tray ICO (Win32 error " + std::to_string(GetLastError()) + "); trying PNG fallback");
-        hIcon_ = LoadPngIcon(exe_dir + "\\64x64-2.png");
-    }
-    if (!hIcon_) {
-        LOG_WARNING("Failed to load custom icon from: " + icon_path);
-        hIcon_ = LoadIcon(nullptr, IDI_APPLICATION);
-        LOG_INFO("Using default Windows icon");
-    } else {
-        LOG_INFO("Custom tray icon loaded successfully");
-    }
-    nid_.hIcon = hIcon_;
-
-    strcpy_s(nid_.szTip, "ClipVault\nApp: Exited\nService: Running");
-
-    if (!Shell_NotifyIconA(NIM_ADD, &nid_)) {
-        LOG_ERROR("Failed to add tray icon");
-        DestroyWindow(hwnd_);
-        hwnd_ = nullptr;
-        return false;
-    }
-    icon_visible_ = true;
-
-    rebuild_menu();
-
-    initialized_ = true;
-    LOG_INFO("System tray initialized successfully");
-
     return true;
 }
 
 void SystemTray::shutdown()
 {
-    if (!initialized_) {
-        return;
-    }
-
-    LOG_INFO("Shutting down system tray...");
-
-    // Shutdown hotkey manager first
-    HotkeyManager::instance().shutdown();
-
-    if (menu_) {
-        DestroyMenu(menu_);
-        menu_ = nullptr;
-    }
-
+    if (!window_) return;
     if (icon_visible_) {
-        Shell_NotifyIconA(NIM_DELETE, &nid_);
+        auto data = icon_data(0);
+        Shell_NotifyIconW(NIM_DELETE, &data);
         icon_visible_ = false;
     }
-
-    if (hIcon_) {
-        DestroyIcon(hIcon_);
-        hIcon_ = nullptr;
-    }
-
-    if (hwnd_) {
-        DestroyWindow(hwnd_);
-        hwnd_ = nullptr;
-    }
-
-    // Shutdown GDI+
-    if (gdiplus_token_) {
-        Gdiplus::GdiplusShutdown(gdiplus_token_);
-        gdiplus_token_ = 0;
-    }
-
-    initialized_ = false;
+    DestroyWindow(window_);
+    window_ = nullptr;
+    if (icon_) DestroyIcon(icon_);
+    icon_ = nullptr;
 }
 
-int SystemTray::run()
+NOTIFYICONDATAW SystemTray::icon_data(UINT flags) const
 {
-    if (!initialized_) {
-        LOG_ERROR("Tray not initialized, cannot run");
-        return 1;
-    }
-
-    LOG_INFO("Entering message loop...");
-    LOG_INFO("  Waiting for messages (tray, hotkey, etc.)");
-    running_ = true;
-
-    MSG msg;
-    while (running_ && GetMessage(&msg, nullptr, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessage(&msg);
-    }
-
-    LOG_INFO("Message loop ended");
-    return 0;
+    NOTIFYICONDATAW data{};
+    data.cbSize = sizeof(data);
+    data.hWnd = window_;
+    data.uID = kIconId;
+    data.uFlags = flags;
+    data.uCallbackMessage = kTrayMessage;
+    data.hIcon = icon_ ? icon_ : LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_APPLICATION));
+    copy_text(data.szTip, L"ClipVault\n" + status_);
+    return data;
 }
 
-void SystemTray::quit()
+void SystemTray::add_icon()
 {
-    LOG_INFO("Quit requested");
-    running_ = false;
-    PostQuitMessage(0);
+    if (!wants_icon_) return;
+    auto data = icon_data(NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP);
+    icon_visible_ = Shell_NotifyIconW(NIM_ADD, &data) || Shell_NotifyIconW(NIM_MODIFY, &data);
+    // The taskbar may not be there yet right after signing in.
+    if (icon_visible_) KillTimer(window_, kRetryIconTimer);
+    else SetTimer(window_, kRetryIconTimer, 2000, nullptr);
 }
 
-void SystemTray::show_notification(const std::string& title, const std::string& message)
+void SystemTray::set_status(const std::string& status, bool can_save)
 {
-    if (!initialized_) {
-        return;
+    status_ = paths::to_wide(status);
+    can_save_ = can_save;
+    if (!icon_visible_) return;
+    auto data = icon_data(NIF_TIP | NIF_SHOWTIP);
+    Shell_NotifyIconW(NIM_MODIFY, &data);
+}
+
+void SystemTray::show_notification(const std::string& title, const std::string& message, bool warning)
+{
+    if (!icon_visible_) return;
+    auto data = icon_data(NIF_INFO | NIF_REALTIME);
+    copy_text(data.szInfoTitle, paths::to_wide(title));
+    copy_text(data.szInfo, paths::to_wide(message));
+    // ClipVault plays its own sound, and quiet hours apply while playing.
+    data.dwInfoFlags = (warning ? NIIF_WARNING : NIIF_USER) | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+    data.hBalloonIcon = nullptr;
+    Shell_NotifyIconW(NIM_MODIFY, &data);
+}
+
+void SystemTray::show_menu()
+{
+    const HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status_.c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (can_save_ ? 0 : MF_GRAYED), kMenuSave, L"Save Clip");
+    AppendMenuW(menu, MF_STRING, kMenuOpen, L"Open ClipVault");
+    AppendMenuW(menu, MF_STRING, kMenuFolder, L"Open Clips Folder");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kMenuHide, L"Hide Tray Icon");
+    AppendMenuW(menu, MF_STRING, kMenuExit, L"Exit ClipVault");
+    SetMenuDefaultItem(menu, kMenuOpen, FALSE);
+
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    SetForegroundWindow(window_); // Otherwise the menu stays open when clicking elsewhere.
+    const UINT choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+        cursor.x, cursor.y, 0, window_, nullptr);
+    PostMessageW(window_, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+
+    if (choice == kMenuHide) {
+        auto data = icon_data(0);
+        Shell_NotifyIconW(NIM_DELETE, &data);
+        icon_visible_ = false;
+        wants_icon_ = false; // Until ClipVault is started again.
+    } else if (on_command) {
+        if (choice == kMenuSave) on_command(Command::SaveClip);
+        else if (choice == kMenuOpen) on_command(Command::OpenWindow);
+        else if (choice == kMenuFolder) on_command(Command::OpenClipsFolder);
+        else if (choice == kMenuExit) on_command(Command::Exit);
     }
-
-    nid_.uFlags = NIF_INFO;
-    strcpy_s(nid_.szInfoTitle, title.c_str());
-    strcpy_s(nid_.szInfo, message.c_str());
-    nid_.dwInfoFlags = NIIF_INFO;
-    nid_.uTimeout = 3000;
-
-    Shell_NotifyIconA(NIM_MODIFY, &nid_);
-
-    // Reset flags
-    nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-
-    LOG_INFO("Notification shown: " + title + " - " + message);
 }
 
-LRESULT CALLBACK SystemTray::WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+LRESULT SystemTray::handle(UINT message, WPARAM wparam, LPARAM lparam)
 {
-    SystemTray* self = reinterpret_cast<SystemTray*>(GetWindowLongPtrA(hwnd, GWLP_USERDATA));
-
-    switch (msg) {
-        case WM_TRAYICON:
-            if (self) {
-                self->handle_tray_message(wParam, lParam);
-            }
-            return 0;
-
-        case WM_COMMAND:
-            if (self) {
-                int command = LOWORD(wParam);
-                if (command == MENU_OPEN && self->open_ui_callback_) {
-                    self->open_ui_callback_();
-                } else if (command == MENU_HIDE_TRAY_ICON) {
-                    self->hide_icon();
-                } else if (self->menu_callback_) {
-                    self->menu_callback_(command);
-                }
-            }
-            return 0;
-
-        case WM_HOTKEY:
-            if (self) {
-                LOG_DEBUG("WM_HOTKEY received in tray WindowProc (ID: " + std::to_string((int)wParam) + ")");
-                HotkeyManager::instance().handle_hotkey_message(wParam);
-            }
-            return 0;
-
-        case WM_DESTROY:
-            PostQuitMessage(0);
-            return 0;
-    }
-
-    return DefWindowProcA(hwnd, msg, wParam, lParam);
-}
-
-void SystemTray::handle_tray_message(WPARAM wParam, LPARAM lParam)
-{
-    switch (lParam) {
-        case WM_RBUTTONUP:
-        case WM_CONTEXTMENU:
-            show_context_menu();
-            break;
-
+    if (message == kTrayMessage) {
+        switch (LOWORD(lparam)) {
         case WM_LBUTTONUP:
-            // Single-click - show window if callback is set
-            LOG_INFO("Tray icon single-clicked");
-            if (tray_click_callback_) {
-                tray_click_callback_();
-            }
+        case NIN_BALLOONUSERCLICK:
+            if (on_command) on_command(Command::OpenWindow);
             break;
-
-        case WM_LBUTTONDBLCLK:
-            // Double-click is logged only; single-click handles opening.
-            LOG_INFO("Tray icon double-clicked");
+        case WM_RBUTTONUP:
+            show_menu();
             break;
+        }
+        return 0;
     }
+    if (message == taskbar_created_ && taskbar_created_) {
+        add_icon(); // Explorer restarted and forgot every icon.
+        return 0;
+    }
+    if (message == WM_TIMER && wparam == kRetryIconTimer) {
+        add_icon();
+        return 0;
+    }
+    if (on_message && on_message(message, wparam, lparam)) return 0;
+    if (message == WM_CLOSE) {
+        PostQuitMessage(0); // Without its window the recorder would live on, deaf.
+        return 0;
+    }
+    return DefWindowProcW(window_, message, wparam, lparam);
 }
 
-void SystemTray::show_context_menu()
+LRESULT CALLBACK SystemTray::window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
 {
-    rebuild_menu();
-
-    POINT pt;
-    GetCursorPos(&pt);
-
-    // Required to make menu disappear when clicking elsewhere
-    SetForegroundWindow(hwnd_);
-
-    TrackPopupMenu(
-        menu_,
-        TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-        pt.x, pt.y,
-        0,
-        hwnd_,
-        nullptr
-    );
-
-    // Required for proper menu behavior
-    PostMessage(hwnd_, WM_NULL, 0, 0);
+    auto& self = instance();
+    // Messages can arrive before CreateWindowEx returns.
+    if (window != self.window_) return DefWindowProcW(window, message, wparam, lparam);
+    return self.handle(message, wparam, lparam);
 }
 
 } // namespace clipvault

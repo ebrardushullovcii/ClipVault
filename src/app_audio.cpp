@@ -4,6 +4,7 @@
 #include "game_detector.h"
 #include "json.hpp"
 #include "logger.h"
+#include "paths.h"
 #include "wasapi_loopback.h"
 
 #include <obs.h>
@@ -13,13 +14,13 @@
 #include <audiopolicy.h>
 #include <mmdeviceapi.h>
 #include <mmsystem.h>
-#include <shlobj.h>
 #include <tlhelp32.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <deque>
 #include <set>
 #include <thread>
@@ -37,6 +38,9 @@ const IID kIidMMDeviceEnumeratorLocal = {
 };
 const CLSID kClsidMMDeviceEnumeratorLocal = {
     0xBCDE0395, 0xE52F, 0x467C, {0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E}
+};
+const IID kIidMMNotificationClient = {
+    0x7991EEC9, 0x7E89, 0x4D85, {0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0}
 };
 const IID kIidAudioSessionManager2Local = {
     0x77AA99A0, 0x1BD6, 0x484F, {0x8B, 0xC7, 0x2C, 0x65, 0x4C, 0x9A, 0x9B, 0x6F}
@@ -137,6 +141,49 @@ public:
 private:
     std::atomic<ULONG> ref_count_{1};
     std::atomic<bool>& dirty_flag_;
+};
+
+// Notices outputs coming and going, so new ones are listened to as well.
+class DeviceListener final : public IMMNotificationClient {
+public:
+    explicit DeviceListener(std::atomic<bool>& changed)
+        : changed_(changed)
+    {
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+    {
+        if (!ppv) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, kIidMMNotificationClient)) {
+            *ppv = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_count_; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG next = --ref_count_;
+        if (next == 0) delete this;
+        return next;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return note(); }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return note(); }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return note(); }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow, ERole, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+
+private:
+    HRESULT note()
+    {
+        changed_ = true;
+        return S_OK;
+    }
+
+    std::atomic<ULONG> ref_count_{1};
+    std::atomic<bool>& changed_;
 };
 
 // ============================================================================
@@ -452,6 +499,15 @@ public:
         return snap;
     }
 
+    bool has_exited_target() const
+    {
+        std::lock_guard<std::mutex> lock(streams_mutex_);
+        for (const auto& entry : streams_) {
+            if (entry.second.stream && entry.second.stream->target_exited()) return true;
+        }
+        return false;
+    }
+
     int track_index() const { return track_index_; }
     const PerAppTrackConfig& config() const { return config_; }
 
@@ -460,7 +516,6 @@ private:
         std::string exe_name;
         std::string game_name;
         std::unique_ptr<ProcessLoopbackStream> stream;
-        std::deque<float> mix_fifo; // Interleaved stereo floats used only in multi_mode_
     };
 
     struct ActivityBucket {
@@ -522,6 +577,9 @@ private:
             return;
         }
 
+        // Silence adds nothing to a mix, and skipping it lets the mixer thread sleep.
+        if (silent) return;
+
         // Multi-root path: push into this stream's FIFO for the 10ms stereo float mixer thread.
         // Keep standing FIFO bounded tightly (40ms) so multi-PID tracks stay tightly in sync with Track 1.
         const size_t max_fifo_samples = static_cast<size_t>(sample_rate_) / 25 * 2; // 40ms cap
@@ -533,6 +591,7 @@ private:
             fifo.erase(fifo.begin(), fifo.begin() + static_cast<std::ptrdiff_t>(drop));
         }
         fifo.insert(fifo.end(), samples, samples + count);
+        mixer_wake_.notify_one();
     }
 
     void start_mixer_thread()
@@ -547,6 +606,8 @@ private:
             if (mixer_thread_.joinable()) mixer_thread_.join();
             return;
         }
+        { std::lock_guard<std::mutex> lock(fifo_mutex_); } // The mixer sees the flag or gets the wake-up.
+        mixer_wake_.notify_one();
         if (mixer_thread_.joinable()) {
             mixer_thread_.join();
         }
@@ -556,22 +617,37 @@ private:
 
     void mixer_loop()
     {
-        // Request 1ms timer resolution while mixing so 10ms sleep_until does not drift to 15.6ms.
-        timeBeginPeriod(1);
-
         const uint32_t chunk_frames = sample_rate_ / 100; // 10ms (480 frames @ 48kHz)
         const size_t chunk_samples = static_cast<size_t>(chunk_frames) * 2;
         const uint64_t chunk_ns = 10000000ULL;
         std::vector<float> mixed(chunk_samples, 0.0f);
 
-        auto next_wake = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+        // 10 ms steps need a finer clock than Windows' default, but only while there is sound.
+        bool precise = false;
+        auto next_wake = std::chrono::steady_clock::now();
         while (mixer_running_.load() && !shutting_down_.load()) {
+            {
+                std::unique_lock<std::mutex> lock(fifo_mutex_);
+                const auto has_work = [this] {
+                    if (!mixer_running_.load() || shutting_down_.load()) return true;
+                    for (const auto& entry : mix_fifos_) if (!entry.second.empty()) return true;
+                    return false;
+                };
+                if (!has_work()) {
+                    if (precise) timeEndPeriod(1);
+                    precise = false;
+                    mixer_wake_.wait(lock, has_work);
+                    next_wake = std::chrono::steady_clock::now();
+                }
+            }
+            if (!precise) {
+                timeBeginPeriod(1);
+                precise = true;
+            }
+            next_wake += std::chrono::milliseconds(10);
             std::this_thread::sleep_until(next_wake);
             const auto now_tp = std::chrono::steady_clock::now();
-            next_wake += std::chrono::milliseconds(10);
-            if (next_wake + std::chrono::milliseconds(20) < now_tp) {
-                next_wake = now_tp + std::chrono::milliseconds(10);
-            }
+            if (next_wake + std::chrono::milliseconds(20) < now_tp) next_wake = now_tp;
 
             std::fill(mixed.begin(), mixed.end(), 0.0f);
             bool any_data = false;
@@ -620,7 +696,7 @@ private:
             }
         }
 
-        timeEndPeriod(1);
+        if (precise) timeEndPeriod(1);
     }
 
     int track_index_ = 0;
@@ -635,6 +711,7 @@ private:
     std::unordered_map<DWORD, StreamEntry> streams_;
 
     std::mutex fifo_mutex_;
+    std::condition_variable mixer_wake_;
     std::unordered_map<DWORD, std::deque<float>> mix_fifos_;
     std::atomic<bool> mixer_running_{false};
     std::thread mixer_thread_;
@@ -648,11 +725,11 @@ private:
 // ============================================================================
 
 struct AppAudioManager::SessionWatcherState {
-    bool com_initialized = false;
     IMMDeviceEnumerator* enumerator = nullptr;
-    IMMDevice* device = nullptr;
-    IAudioSessionManager2* manager = nullptr;
-    SessionNotificationListener* listener = nullptr;
+    DeviceListener* devices = nullptr;
+    SessionNotificationListener* sessions = nullptr;
+    std::vector<IAudioSessionManager2*> outputs; // Every active output, not just the default one
+    std::atomic<bool> outputs_changed{false};
 };
 
 AppAudioManager& AppAudioManager::instance()
@@ -670,61 +747,76 @@ void AppAudioManager::start_session_watcher()
 {
     if (watcher_) return;
     auto state = std::make_unique<SessionWatcherState>();
-    const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    state->com_initialized = SUCCEEDED(hr_com);
-
     if (FAILED(CoCreateInstance(kClsidMMDeviceEnumeratorLocal, nullptr, CLSCTX_ALL,
-                                kIidMMDeviceEnumeratorLocal, reinterpret_cast<void**>(&state->enumerator))) ||
-        !state->enumerator) {
-        if (state->com_initialized) CoUninitialize();
-        return;
-    }
-    if (FAILED(state->enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &state->device)) || !state->device) {
-        state->enumerator->Release();
-        if (state->com_initialized) CoUninitialize();
-        return;
-    }
-    if (FAILED(state->device->Activate(kIidAudioSessionManager2Local, CLSCTX_ALL, nullptr,
-                                       reinterpret_cast<void**>(&state->manager))) ||
-        !state->manager) {
-        state->device->Release();
-        state->enumerator->Release();
-        if (state->com_initialized) CoUninitialize();
-        return;
-    }
-
-    state->listener = new SessionNotificationListener(sessions_dirty_);
-    if (FAILED(state->manager->RegisterSessionNotification(state->listener))) {
-        state->listener->Release();
-        state->manager->Release();
-        state->device->Release();
-        state->enumerator->Release();
-        if (state->com_initialized) CoUninitialize();
-        return;
-    }
-
-    // Required by WASAPI so notifications begin firing immediately.
-    IAudioSessionEnumerator* dummy_enum = nullptr;
-    if (SUCCEEDED(state->manager->GetSessionEnumerator(&dummy_enum)) && dummy_enum) {
-        dummy_enum->Release();
-    }
-
+            kIidMMDeviceEnumeratorLocal, reinterpret_cast<void**>(&state->enumerator)))) return;
+    state->sessions = new SessionNotificationListener(sessions_dirty_);
+    state->devices = new DeviceListener(state->outputs_changed);
+    state->enumerator->RegisterEndpointNotificationCallback(state->devices);
     watcher_ = std::move(state);
-    LOG_INFO("[APP_AUDIO] IAudioSessionNotification watcher registered");
+    watch_outputs();
+}
+
+// An app announces itself when it opens an audio session on whichever output it plays to.
+void AppAudioManager::watch_outputs()
+{
+    auto& state = *watcher_;
+    const auto forget = [&state] {
+        for (auto* output : state.outputs) {
+            output->UnregisterSessionNotification(state.sessions);
+            output->Release();
+        }
+        state.outputs.clear();
+    };
+    forget();
+
+    IMMDeviceCollection* devices = nullptr;
+    if (FAILED(state.enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices)) || !devices) return;
+    UINT count = 0;
+    devices->GetCount(&count);
+    for (UINT i = 0; i < count; ++i) {
+        IMMDevice* device = nullptr;
+        if (FAILED(devices->Item(i, &device)) || !device) continue;
+        IAudioSessionManager2* output = nullptr;
+        if (SUCCEEDED(device->Activate(kIidAudioSessionManager2Local, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&output))) && output) {
+            // Notifications only start once the existing sessions have been listed.
+            IAudioSessionEnumerator* existing = nullptr;
+            if (SUCCEEDED(output->RegisterSessionNotification(state.sessions)) &&
+                SUCCEEDED(output->GetSessionEnumerator(&existing)) && existing) existing->Release();
+            state.outputs.push_back(output);
+        }
+        device->Release();
+    }
+    devices->Release();
+    LOG_INFO("[APP_AUDIO] Listening for new apps on " + std::to_string(state.outputs.size()) + " output(s)");
 }
 
 void AppAudioManager::stop_session_watcher()
 {
     if (!watcher_) return;
-    if (watcher_->manager && watcher_->listener) {
-        watcher_->manager->UnregisterSessionNotification(watcher_->listener);
+    auto& state = *watcher_;
+    state.enumerator->UnregisterEndpointNotificationCallback(state.devices);
+    for (auto* output : state.outputs) {
+        output->UnregisterSessionNotification(state.sessions);
+        output->Release();
     }
-    if (watcher_->listener) watcher_->listener->Release();
-    if (watcher_->manager) watcher_->manager->Release();
-    if (watcher_->device) watcher_->device->Release();
-    if (watcher_->enumerator) watcher_->enumerator->Release();
-    if (watcher_->com_initialized) CoUninitialize();
+    state.devices->Release();
+    state.sessions->Release();
+    state.enumerator->Release();
     watcher_.reset();
+}
+
+bool AppAudioManager::needs_sync()
+{
+    if (watcher_ && watcher_->outputs_changed.exchange(false)) {
+        watch_outputs();
+        return true;
+    }
+    if (sessions_dirty_.exchange(false)) return true;
+    std::lock_guard<std::mutex> lock(slots_mutex_);
+    for (const auto& slot : slots_) {
+        if (slot->has_exited_target()) return true;
+    }
+    return false;
 }
 
 bool AppAudioManager::initialize()
@@ -802,21 +894,7 @@ void AppAudioManager::sync_routes()
     if (!active_.load()) return;
 
     const DWORD self_pid = GetCurrentProcessId();
-    auto proc_map = snapshot_processes();
-    auto sessions = enumerate_audio_sessions();
-
-    // Ensure every active audio session PID is also present in proc_map.
-    for (const auto& sess : sessions) {
-        if (sess.pid == 0 || sess.pid == self_pid) continue;
-        if (proc_map.count(sess.pid) == 0 && !sess.executable.empty()) {
-            ProcSnapEntry entry;
-            entry.pid = sess.pid;
-            entry.ppid = 0;
-            entry.exe_name = sess.executable;
-            entry.exe_lower = to_lower_ascii(sess.executable);
-            proc_map[sess.pid] = std::move(entry);
-        }
-    }
+    const auto proc_map = snapshot_processes();
 
     std::lock_guard<std::mutex> lock(slots_mutex_);
     if (slots_.empty()) return;
@@ -963,11 +1041,7 @@ std::string build_list_audio_apps_json()
     Logger::instance().set_console_output(false);
 
     // Load persisted user settings (best-effort) so custom_games / ignored_executables apply.
-    char appdata[MAX_PATH]{};
-    if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_APPDATA, nullptr, 0, appdata))) {
-        std::string settings_path = std::string(appdata) + "\\ClipVault\\settings.json";
-        ConfigManager::instance().load(settings_path);
-    }
+    ConfigManager::instance().load(paths::config_dir() + "\\settings.json");
 
     GameDatabase::instance().load("config/games_database.json");
     auto& catalog = GameCatalog::instance();

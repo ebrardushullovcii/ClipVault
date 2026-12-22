@@ -30,7 +30,8 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import { GameTagEditor } from '../GameTagEditor'
-import { releaseVideo, silenceVideo } from '../../utils/media'
+import { formatTime, PlaybackClock, Playhead, usePlaybackPosition } from './PlaybackPosition'
+import { clipVideoUrl, followVideoFrames, releaseVideo, silenceVideo } from '../../utils/media'
 import type { VideoMetadata } from '../../hooks/useVideoMetadata'
 import { useStreamingAudio } from '../../hooks/useStreamingAudio'
 import type { StreamingAudioTrack } from '../../hooks/useStreamingAudio'
@@ -57,6 +58,8 @@ interface EditorProps {
 }
 
 const MIN_TRIM_LENGTH = 1
+// This close to the end marker, check on every monitor refresh so the loop stays exact.
+const LOOP_PRECISION_SECONDS = 0.25
 
 const toFiniteNumber = (value: number | undefined | null): number => {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -205,7 +208,18 @@ export const Editor: FC<EditorProps> = ({
   const timelineRef = useRef<HTMLDivElement>(null)
   const [resolvedMetadata, setResolvedMetadata] = useState(metadata)
   const [isPlaying, setIsPlaying] = useState(false)
-  const [currentTime, setCurrentTime] = useState(0)
+  // Moves on every frame during playback, without rendering the editor.
+  const position = usePlaybackPosition()
+  // Where the playhead last came to rest: after a seek, a pause or a loop.
+  const [settledTime, setSettledTime] = useState(0)
+  const setCurrentTime = useCallback(
+    (next: number | ((previous: number) => number)) => {
+      const time = typeof next === 'function' ? next(position.get()) : next
+      position.set(time)
+      setSettledTime(time)
+    },
+    [position]
+  )
   const [duration, setDuration] = useState(metadata.duration || 0)
 
   const startAudioPlaybackRef = useRef<((fromTime: number) => void) | null>(null)
@@ -263,6 +277,7 @@ export const Editor: FC<EditorProps> = ({
   const [isExporting, setIsExporting] = useState(false)
   const [exportProgress, setExportProgress] = useState(0)
   const [exportStatus, setExportStatus] = useState<'idle' | 'success' | 'error'>('idle')
+  const [exportNotice, setExportNotice] = useState<string | null>(null)
   const [targetSizeMB, setTargetSizeMB] = useState<number | 'original'>(
     exportDefaults?.targetSizeMB ?? 10
   )
@@ -272,9 +287,7 @@ export const Editor: FC<EditorProps> = ({
   const [exportResolution, setExportResolution] = useState<string>(
     exportDefaults?.resolution ?? 'original'
   )
-  const [videoSrc, setVideoSrc] = useState(
-    `clipvault://clip/${encodeURIComponent(clip.filename)}?v=${encodeURIComponent(clip.modifiedAt)}`
-  )
+  const [videoSrc, setVideoSrc] = useState(clipVideoUrl(clip.path, clip.modifiedAt))
   const saveTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const flushPendingEditorStateRef = useRef<(() => Promise<boolean>) | null>(null)
   const [isEditorHydrated, setIsEditorHydrated] = useState(false)
@@ -282,7 +295,7 @@ export const Editor: FC<EditorProps> = ({
   const minTrimLength = Math.min(MIN_TRIM_LENGTH, safeDuration)
   const clampedTrimStart = clamp(toFiniteNumber(trimStart), 0, safeDuration)
   const clampedTrimEnd = clamp(toFiniteNumber(trimEnd), clampedTrimStart, safeDuration)
-  const clampedCurrentTime = clamp(toFiniteNumber(currentTime), 0, safeDuration)
+  const clampedCurrentTime = clamp(toFiniteNumber(settledTime), 0, safeDuration)
   const hasResolvedDimensions = resolvedMetadata.width > 0 && resolvedMetadata.height > 0
   const hasResolvedFps = resolvedMetadata.fps > 0
   const hasResolvedBitrate = resolvedMetadata.bitrate > 0
@@ -350,7 +363,7 @@ export const Editor: FC<EditorProps> = ({
         return newTrimStart
       })
     },
-    []
+    [setCurrentTime]
   )
 
   // Load settings
@@ -810,8 +823,10 @@ export const Editor: FC<EditorProps> = ({
   const insideTrimRef = useRef(false)
   // Whether playback should loop within trim region (set on play/seek/skip from inside trim)
   const loopWithinTrimRef = useRef(false)
-  // rAF handle stored in ref so play/pause handlers can start/stop loop
-  const rafIdRef = useRef<number | null>(null)
+  // Where a dragged playhead went while the video was still seeking
+  const queuedSeekRef = useRef<number | null>(null)
+  // Stops the per-frame loop; stored in ref so play/pause handlers can start/stop it
+  const stopFramesRef = useRef<(() => void) | null>(null)
 
   const updateLoopIntent = useCallback(
     (time: number) => {
@@ -820,15 +835,13 @@ export const Editor: FC<EditorProps> = ({
     [trimStart, trimEnd]
   )
 
-  const stopRafLoop = useCallback(() => {
-    if (rafIdRef.current !== null) {
-      cancelAnimationFrame(rafIdRef.current)
-      rafIdRef.current = null
-    }
+  const stopFrameLoop = useCallback(() => {
+    stopFramesRef.current?.()
+    stopFramesRef.current = null
   }, [])
 
-  const startRafLoop = useCallback(() => {
-    stopRafLoop()
+  const startFrameLoop = useCallback(() => {
+    stopFrameLoop()
     const video = videoRef.current
     if (!video) return
 
@@ -844,14 +857,16 @@ export const Editor: FC<EditorProps> = ({
         setCurrentTime(trimStart)
         startAudioPlaybackRef.current?.(trimStart)
       } else {
-        setCurrentTime(t)
+        position.advance(t)
       }
-
-      rafIdRef.current = requestAnimationFrame(tick)
     }
 
-    rafIdRef.current = requestAnimationFrame(tick)
-  }, [trimStart, trimEnd, stopRafLoop, syncAudioPlayback])
+    stopFramesRef.current = followVideoFrames(
+      video,
+      tick,
+      () => loopWithinTrimRef.current && video.currentTime >= trimEnd - LOOP_PRECISION_SECONDS
+    )
+  }, [trimStart, trimEnd, stopFrameLoop, syncAudioPlayback, position, setCurrentTime])
 
   // Video event handlers
   useEffect(() => {
@@ -859,6 +874,7 @@ export const Editor: FC<EditorProps> = ({
     if (!video) return
 
     const handleLoadedMetadata = () => {
+      queuedSeekRef.current = null
       setResolvedMetadata(previous => ({ ...previous, duration: video.duration }))
       syncTimelineBounds(video.duration, {
         forceTrimEnd: !isTrimEndFromMetadataRef.current,
@@ -877,23 +893,28 @@ export const Editor: FC<EditorProps> = ({
       const t = video.currentTime
       insideTrimRef.current = t >= trimStart && t < trimEnd
       loopWithinTrimRef.current = t >= trimStart && t < trimEnd
-      startRafLoop()
+      startFrameLoop()
     }
 
     const handlePause = () => {
       setIsPlaying(false)
       stopAudioPlayback()
-      stopRafLoop()
+      stopFrameLoop()
       // Sync final position
       setCurrentTime(video.currentTime)
     }
 
     const handleWaiting = () => {
       stopAudioPlayback()
-      stopRafLoop()
+      stopFrameLoop()
     }
 
     const handleSeeked = () => {
+      if (queuedSeekRef.current !== null) {
+        video.currentTime = queuedSeekRef.current
+        queuedSeekRef.current = null
+        return
+      }
       setCurrentTime(video.currentTime)
       if (!video.paused && !video.ended) handlePlay()
     }
@@ -927,12 +948,12 @@ export const Editor: FC<EditorProps> = ({
     document.addEventListener('fullscreenchange', enforceMutedVideo)
     document.addEventListener('visibilitychange', handleVisibility)
 
-    // Restart rAF loop if video is currently playing (e.g. trim markers changed mid-playback)
+    // Restart the frame loop if video is currently playing (e.g. trim markers changed mid-playback)
     if (!video.paused && !video.ended) {
       const t = video.currentTime
       insideTrimRef.current = t >= trimStart && t < trimEnd
       loopWithinTrimRef.current = t >= trimStart && t < trimEnd
-      startRafLoop()
+      startFrameLoop()
     }
 
     return () => {
@@ -946,9 +967,17 @@ export const Editor: FC<EditorProps> = ({
       video.removeEventListener('ended', handleEnded)
       document.removeEventListener('fullscreenchange', enforceMutedVideo)
       document.removeEventListener('visibilitychange', handleVisibility)
-      stopRafLoop()
+      stopFrameLoop()
     }
-  }, [trimStart, trimEnd, startRafLoop, stopRafLoop, stopAudioPlayback, syncTimelineBounds])
+  }, [
+    trimStart,
+    trimEnd,
+    startFrameLoop,
+    stopFrameLoop,
+    stopAudioPlayback,
+    syncTimelineBounds,
+    setCurrentTime,
+  ])
 
   useEffect(() => {
     const video = videoRef.current
@@ -1037,7 +1066,8 @@ export const Editor: FC<EditorProps> = ({
   const skip = useCallback(
     (seconds: number) => {
       if (videoRef.current) {
-        const newTime = Math.max(0, Math.min(duration, currentTime + seconds))
+        const newTime = Math.max(0, Math.min(duration, position.get() + seconds))
+        queuedSeekRef.current = null
         videoRef.current.currentTime = newTime
         setCurrentTime(newTime)
         updateLoopIntent(newTime)
@@ -1047,7 +1077,7 @@ export const Editor: FC<EditorProps> = ({
         }
       }
     },
-    [currentTime, duration, isPlaying, startAudioPlayback, updateLoopIntent]
+    [position, setCurrentTime, duration, isPlaying, startAudioPlayback, updateLoopIntent]
   )
 
   const skipFrame = useCallback(
@@ -1055,7 +1085,8 @@ export const Editor: FC<EditorProps> = ({
       if (videoRef.current && resolvedMetadata.fps > 0) {
         const frameTime = 1 / resolvedMetadata.fps
         const adjustment = direction === 'forward' ? frameTime : -frameTime
-        const newTime = Math.max(0, Math.min(duration, currentTime + adjustment))
+        const newTime = Math.max(0, Math.min(duration, position.get() + adjustment))
+        queuedSeekRef.current = null
         videoRef.current.currentTime = newTime
         setCurrentTime(newTime)
         updateLoopIntent(newTime)
@@ -1065,13 +1096,22 @@ export const Editor: FC<EditorProps> = ({
         }
       }
     },
-    [currentTime, duration, resolvedMetadata.fps, isPlaying, startAudioPlayback, updateLoopIntent]
+    [
+      position,
+      setCurrentTime,
+      duration,
+      resolvedMetadata.fps,
+      isPlaying,
+      startAudioPlayback,
+      updateLoopIntent,
+    ]
   )
 
   const seek = useCallback(
     (time: number) => {
       if (videoRef.current) {
         const newTime = Math.max(0, Math.min(duration, time))
+        queuedSeekRef.current = null
         videoRef.current.currentTime = newTime
         setCurrentTime(newTime)
         updateLoopIntent(newTime)
@@ -1081,7 +1121,23 @@ export const Editor: FC<EditorProps> = ({
         }
       }
     },
-    [duration, isPlaying, startAudioPlayback, updateLoopIntent]
+    [setCurrentTime, duration, isPlaying, startAudioPlayback, updateLoopIntent]
+  )
+
+  // Chromium abandons a running seek when the next one starts. Dragging moves faster than a clip can
+  // seek, so without waiting for each picture none would show until the mouse rests.
+  const scrub = useCallback(
+    (time: number) => {
+      if (!videoRef.current?.seeking) {
+        seek(time)
+        return
+      }
+      const newTime = Math.max(0, Math.min(duration, time))
+      queuedSeekRef.current = newTime
+      setCurrentTime(newTime)
+      updateLoopIntent(newTime)
+    },
+    [seek, setCurrentTime, duration, updateLoopIntent]
   )
 
   const lazyExtractTracks = useCallback(
@@ -1242,7 +1298,7 @@ export const Editor: FC<EditorProps> = ({
       } else if (isDragging === 'end') {
         setTrimEnd(Math.max(clampedTrimStart + minTrimLength, Math.min(safeDuration, time)))
       } else if (isDragging === 'playhead') {
-        seek(time)
+        scrub(time)
       }
     }
 
@@ -1259,15 +1315,7 @@ export const Editor: FC<EditorProps> = ({
       document.removeEventListener('mousemove', handleMouseMove)
       document.removeEventListener('mouseup', handleMouseUp)
     }
-  }, [clampedTrimEnd, clampedTrimStart, isDragging, minTrimLength, safeDuration, seek])
-
-  // Format time display
-  const formatTime = (seconds: number): string => {
-    const mins = Math.floor(seconds / 60)
-    const secs = Math.floor(seconds % 60)
-    const ms = Math.floor((seconds % 1) * 100)
-    return `${mins}:${secs.toString().padStart(2, '0')}.${ms.toString().padStart(2, '0')}`
-  }
+  }, [clampedTrimEnd, clampedTrimStart, isDragging, minTrimLength, safeDuration, scrub])
 
   // Add tag
   const handleAddTag = useCallback(() => {
@@ -1297,9 +1345,9 @@ export const Editor: FC<EditorProps> = ({
     }
     releaseAudioPlayback()
     setAudioTrackUrls({})
-    stopRafLoop()
+    stopFrameLoop()
     const video = videoRef.current
-    const position = video?.currentTime ?? currentTime
+    const resumeAt = video?.currentTime ?? position.get()
     if (video) releaseVideo(video)
     try {
       const result = await window.electronAPI.deleteClip(clip.id)
@@ -1314,16 +1362,16 @@ export const Editor: FC<EditorProps> = ({
         video.addEventListener(
           'loadedmetadata',
           () => {
-            video.currentTime = position
+            video.currentTime = resumeAt
           },
           { once: true }
         )
-        setVideoSrc(`clipvault://clip/${encodeURIComponent(clip.filename)}?t=${Date.now()}`)
+        setVideoSrc(clipVideoUrl(clip.path, Date.now()))
       }
     } finally {
       setIsDeleting(false)
     }
-  }, [clip.id, clip.filename, onClose, releaseAudioPlayback, stopRafLoop, currentTime])
+  }, [clip.id, clip.path, onClose, releaseAudioPlayback, stopFrameLoop, position])
 
   // Handle export
   const handleExport = useCallback(async () => {
@@ -1335,6 +1383,7 @@ export const Editor: FC<EditorProps> = ({
     setIsExporting(true)
     setExportProgress(0)
     setExportStatus('idle')
+    setExportNotice(null)
 
     try {
       // Open save dialog
@@ -1370,6 +1419,7 @@ export const Editor: FC<EditorProps> = ({
 
       if (exportResult.success) {
         setExportStatus('success')
+        setExportNotice(exportResult.notice ?? null)
         // Pause editor playback before showing preview
         if (videoRef.current) {
           videoRef.current.pause()
@@ -1385,6 +1435,7 @@ export const Editor: FC<EditorProps> = ({
         }, 2000)
       } else {
         setExportStatus('error')
+        setExportNotice(exportResult.error ?? null)
         setTimeout(() => {
           setIsExporting(false)
           setExportProgress(0)
@@ -1433,7 +1484,7 @@ export const Editor: FC<EditorProps> = ({
     setIsTrimming(true)
     setTrimProgress(0)
 
-    const position = videoRef.current?.currentTime ?? currentTime
+    const resumeAt = videoRef.current?.currentTime ?? position.get()
 
     try {
       // Flush edits before the file and its timeline change.
@@ -1442,7 +1493,7 @@ export const Editor: FC<EditorProps> = ({
       setIsPlaying(false)
       releaseAudioPlayback()
       setAudioTrackUrls({})
-      stopRafLoop()
+      stopFrameLoop()
       if (videoRef.current) {
         videoRef.current.pause()
         videoRef.current.removeAttribute('src')
@@ -1467,8 +1518,7 @@ export const Editor: FC<EditorProps> = ({
         setCurrentTime(0)
 
         // Force video element to reload with fresh file
-        const freshSrc = `clipvault://clip/${encodeURIComponent(clip.filename)}?t=${Date.now()}`
-        setVideoSrc(freshSrc)
+        setVideoSrc(clipVideoUrl(clip.path, Date.now()))
 
         // Notify library of changes
         if (onSave) {
@@ -1495,11 +1545,11 @@ export const Editor: FC<EditorProps> = ({
         video.addEventListener(
           'loadedmetadata',
           () => {
-            video.currentTime = position
+            video.currentTime = resumeAt
           },
           { once: true }
         )
-        setVideoSrc(`clipvault://clip/${encodeURIComponent(clip.filename)}?t=${Date.now()}`)
+        setVideoSrc(clipVideoUrl(clip.path, Date.now()))
       }
       setAudioExtractionKey(key => key + 1)
     } finally {
@@ -1510,14 +1560,14 @@ export const Editor: FC<EditorProps> = ({
   }, [
     clip.id,
     clip.path,
-    clip.filename,
     trimStart,
     trimEnd,
     buildEditorMetadata,
     releaseAudioPlayback,
-    stopRafLoop,
+    stopFrameLoop,
     flushPendingEditorState,
-    currentTime,
+    position,
+    setCurrentTime,
     onSave,
   ])
 
@@ -1525,7 +1575,7 @@ export const Editor: FC<EditorProps> = ({
     <div className="flex h-full flex-col bg-background-primary">
       {/* Header */}
       <div className="window-titlebar flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border bg-background-secondary px-6">
-        <div className="flex min-w-0 items-center gap-4">
+        <div className="flex min-w-[18rem] flex-1 items-center gap-4">
           <button
             onClick={onClose}
             disabled={isTrimming || isDeleting}
@@ -1578,7 +1628,7 @@ export const Editor: FC<EditorProps> = ({
             <h2 className="truncate font-semibold text-text-primary" title={clip.filename}>
               {clip.filename.replace('.mp4', '')}
             </h2>
-            <p className="text-xs text-text-muted">
+            <p className="truncate text-xs text-text-muted">
               {hasResolvedDimensions
                 ? `${resolvedMetadata.width}x${resolvedMetadata.height}`
                 : 'Resolution pending'}
@@ -1592,21 +1642,31 @@ export const Editor: FC<EditorProps> = ({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
-          {/* Tags */}
-          <div className="mr-2 flex items-center gap-1">
-            {tags.map(tag => (
-              <span
-                key={tag}
-                className="flex items-center gap-1 rounded bg-accent-primary/10 px-2 py-1 text-xs text-accent-primary"
-              >
-                {tag}
-                <button onClick={() => handleRemoveTag(tag)} className="hover:text-red-400">
-                  ×
-                </button>
-              </span>
-            ))}
-            <div className="relative">
+        <div className="flex min-w-0 items-center gap-2">
+          {/* Tags. The list scrolls sideways when the window is too narrow for all of them. */}
+          <div className="mr-2 flex min-w-0 items-center gap-1">
+            {tags.length > 0 && (
+              <div className="flex min-w-0 items-center gap-1 overflow-x-auto pr-3 [mask-image:linear-gradient(to_left,transparent,black_1rem)] [scrollbar-width:none]">
+                {tags.map(tag => (
+                  <span
+                    key={tag}
+                    className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded bg-accent-primary/10 px-2 py-1 text-xs text-accent-primary"
+                  >
+                    <span className="max-w-[9rem] truncate" title={tag}>
+                      {tag}
+                    </span>
+                    <button
+                      onClick={() => handleRemoveTag(tag)}
+                      aria-label={`Remove tag ${tag}`}
+                      className="hover:text-red-400"
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            <div className="relative shrink-0">
               <input
                 type="text"
                 value={newTag}
@@ -1622,7 +1682,7 @@ export const Editor: FC<EditorProps> = ({
           <button
             type="button"
             onClick={() => setIsEditingGame(true)}
-            className={`flex items-center gap-1 rounded-lg px-2 py-2 transition-colors ${
+            className={`flex shrink-0 items-center gap-1 rounded-lg px-2 py-2 transition-colors ${
               game
                 ? 'text-purple-400 hover:bg-purple-400/10'
                 : 'text-text-muted hover:bg-background-tertiary hover:text-text-primary'
@@ -1636,7 +1696,7 @@ export const Editor: FC<EditorProps> = ({
           {/* Favorite */}
           <button
             onClick={() => setIsFavorite(!isFavorite)}
-            className={`rounded-lg p-2 transition-colors ${
+            className={`shrink-0 rounded-lg p-2 transition-colors ${
               isFavorite
                 ? 'text-yellow-500 hover:bg-yellow-500/10'
                 : 'text-text-muted hover:bg-background-tertiary hover:text-text-primary'
@@ -1649,7 +1709,7 @@ export const Editor: FC<EditorProps> = ({
           {/* Delete */}
           <button
             onClick={() => setShowDeleteConfirm(true)}
-            className="rounded-lg p-2 text-text-muted transition-colors hover:bg-red-500/10 hover:text-red-500"
+            className="shrink-0 rounded-lg p-2 text-text-muted transition-colors hover:bg-red-500/10 hover:text-red-500"
             title="Delete clip"
             disabled={isTrimming || isDeleting}
           >
@@ -1711,7 +1771,7 @@ export const Editor: FC<EditorProps> = ({
           <div className="flex flex-col gap-6 rounded-xl bg-background-secondary p-5">
             {/* Time display */}
             <div className="flex items-center justify-between text-sm">
-              <span className="font-mono text-text-primary">{formatTime(currentTime)}</span>
+              <PlaybackClock position={position} />
               <span className="font-mono text-text-muted">{formatTime(duration)}</span>
             </div>
 
@@ -1746,16 +1806,11 @@ export const Editor: FC<EditorProps> = ({
               />
 
               {/* Playhead - full height, vertically centered */}
-              <div
-                className="absolute inset-y-0 w-0.5 cursor-ew-resize bg-white"
-                style={{ left: `${(clampedCurrentTime / safeDuration) * 100}%` }}
-                onMouseDown={e => {
-                  e.stopPropagation()
-                  handlePlayheadDragStart()
-                }}
-              >
-                <div className="absolute -left-1.5 top-1/2 h-3 w-3 -translate-y-1/2 rounded-full bg-white shadow-md" />
-              </div>
+              <Playhead
+                position={position}
+                duration={safeDuration}
+                onDragStart={handlePlayheadDragStart}
+              />
 
               {/* Start trim marker - pin style extending above */}
               <div
@@ -1819,7 +1874,7 @@ export const Editor: FC<EditorProps> = ({
               </button>
               <button
                 onClick={togglePlay}
-                className="hover:bg-accent-secondary flex h-10 w-10 items-center justify-center rounded-lg bg-accent-primary transition-colors"
+                className="flex h-10 w-10 items-center justify-center rounded-lg bg-accent-primary transition-colors hover:bg-accent-hover"
               >
                 {isPlaying ? (
                   <Pause className="h-5 w-5 text-background-primary" />
@@ -1995,7 +2050,7 @@ export const Editor: FC<EditorProps> = ({
                         aria-label="Use System Audio (Backup) instead of per-app tracks"
                         className="peer sr-only"
                       />
-                      <div className="relative h-5 w-9 rounded-full bg-background-primary after:absolute after:left-[2px] after:top-[2px] after:h-4 after:w-4 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[18px] peer-disabled:opacity-60" />
+                      <div className="relative h-5 w-9 rounded-full bg-accent-disabled after:absolute after:left-[2px] after:top-[2px] after:h-4 after:w-4 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[18px] peer-disabled:opacity-60" />
                     </label>
                   </div>
                   <p className="mt-1.5 text-[11px] leading-snug text-text-muted">
@@ -2087,22 +2142,22 @@ export const Editor: FC<EditorProps> = ({
                   active
                 </span>
               </div>
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-3">
                 <span>Compression</span>
                 <select
                   value={exportCodec}
                   onChange={e => setExportCodec(e.target.value === 'av1' ? 'av1' : 'h264')}
                   disabled={isExporting || targetSizeMB === 'original'}
-                  className="rounded-md bg-background-tertiary px-2 py-1 text-sm text-text-secondary disabled:opacity-50"
+                  className="w-[10.5rem] min-w-0 rounded-md bg-background-tertiary px-2 py-1 text-sm text-text-secondary disabled:opacity-50"
                 >
-                  <option value="h264">H.264 · Most compatible</option>
-                  <option value="av1">AV1 · Better quality per MB</option>
+                  <option value="h264">H.264 · Compatible</option>
+                  <option value="av1">AV1 · Better quality</option>
                 </select>
               </div>
-              <p className="text-xs text-text-muted/70">
+              <p className="text-xs text-text-muted">
                 {targetSizeMB === 'original'
                   ? 'Keep original copies the recording without recompressing it.'
-                  : 'Discord accepts both. AV1 requires an NVIDIA RTX 40-series or newer GPU.'}
+                  : 'Discord accepts both. AV1 takes longer on graphics cards without AV1 encoding.'}
               </p>
               <div className="flex items-center justify-between">
                 <span>FPS</span>
@@ -2113,7 +2168,7 @@ export const Editor: FC<EditorProps> = ({
                     setExportFps(v === 'original' ? 'original' : Number(v))
                   }}
                   disabled={isExporting || !hasResolvedFps}
-                  className="rounded-md bg-background-tertiary px-2 py-1 text-sm text-text-secondary"
+                  className="w-[10.5rem] min-w-0 rounded-md bg-background-tertiary px-2 py-1 text-sm text-text-secondary"
                 >
                   <option value="original">
                     {hasResolvedFps
@@ -2135,7 +2190,7 @@ export const Editor: FC<EditorProps> = ({
                   value={exportResolution}
                   onChange={e => setExportResolution(e.target.value)}
                   disabled={isExporting || !hasResolvedDimensions}
-                  className="rounded-md bg-background-tertiary px-2 py-1 text-sm text-text-secondary"
+                  className="w-[10.5rem] min-w-0 rounded-md bg-background-tertiary px-2 py-1 text-sm text-text-secondary"
                 >
                   <option value="original">
                     {hasResolvedDimensions
@@ -2157,14 +2212,21 @@ export const Editor: FC<EditorProps> = ({
                 </select>
               </div>
             </div>
-            <div className="mt-4 flex gap-2">
+            {exportNotice && <p className="mt-3 text-xs text-amber-400/90">{exportNotice}</p>}
+            <div className="relative mt-4 flex gap-2">
               <button
                 onClick={handleExport}
                 disabled={isExporting}
                 className={`btn-primary flex flex-1 items-center justify-center gap-2 ${
-                  isExporting ? 'cursor-not-allowed opacity-80' : ''
-                } ${exportStatus === 'success' ? 'bg-green-600 hover:bg-green-700' : ''} ${
-                  exportStatus === 'error' ? 'bg-red-600 hover:bg-red-700' : ''
+                  isExporting
+                    ? 'hover:bg-accent-primary disabled:cursor-default disabled:opacity-100'
+                    : ''
+                } ${
+                  exportStatus === 'success'
+                    ? 'bg-green-700 text-white hover:bg-green-700'
+                    : exportStatus === 'error'
+                      ? 'bg-red-600 text-white hover:bg-red-600'
+                      : ''
                 }`}
               >
                 {isExporting ? (
@@ -2264,15 +2326,16 @@ export const Editor: FC<EditorProps> = ({
                   </div>
                 )}
               </div>
+              {/* Sits in the gap below the button so the panel does not jump when it appears */}
+              {isExporting && exportProgress > 0 && (
+                <div className="absolute inset-x-0 -bottom-2 h-1 overflow-hidden rounded-full bg-background-tertiary">
+                  <div
+                    className="h-full bg-accent-primary transition-all duration-300"
+                    style={{ width: `${exportProgress}%` }}
+                  />
+                </div>
+              )}
             </div>
-            {isExporting && exportProgress > 0 && (
-              <div className="mt-2 h-1 overflow-hidden rounded-full bg-background-tertiary">
-                <div
-                  className="h-full bg-accent-primary transition-all duration-300"
-                  style={{ width: `${exportProgress}%` }}
-                />
-              </div>
-            )}
 
             {/* Trim Original button - always visible, disabled when no trim range set */}
             <div className="mt-3">

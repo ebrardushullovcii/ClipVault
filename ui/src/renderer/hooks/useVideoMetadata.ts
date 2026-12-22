@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useCallback, useState } from 'react'
+import type { ClipInfo } from '../types/electron'
 
 export interface VideoMetadata {
   duration: number
@@ -23,6 +24,7 @@ interface UseVideoMetadataReturn {
     videoPath: string,
     force?: boolean
   ) => Promise<VideoMetadata | undefined>
+  seedMetadata: (clips: ClipInfo[]) => void
   formatDuration: (seconds: number) => string
   formatResolution: (width: number, height: number) => string
 }
@@ -34,42 +36,57 @@ const globalLoadingSet = new Set<string>()
 export const useVideoMetadata = (): UseVideoMetadataReturn => {
   const [metadata, setMetadata] = useState<MetadataCache>(globalMetadataCache)
 
-  const fetchMetadata = async (
-    clipId: string,
-    videoPath: string,
-    force = false
-  ): Promise<VideoMetadata | undefined> => {
-    // Return cached metadata if available
-    if (force) delete globalMetadataCache[clipId]
-    if (globalMetadataCache[clipId]) {
-      return globalMetadataCache[clipId]
+  // The clip list already carries what earlier sessions learned, so cards need no request each.
+  const seedMetadata = useCallback((clips: ClipInfo[]) => {
+    let added = false
+    for (const clip of clips) {
+      if (clip.video && !globalMetadataCache[clip.id]) {
+        globalMetadataCache[clip.id] = clip.video
+        added = true
+      }
     }
+    if (added) setMetadata({ ...globalMetadataCache })
+  }, [])
 
-    // Skip if already loading
-    if (globalLoadingSet.has(clipId)) {
-      return undefined
-    }
+  const fetchMetadata = useCallback(
+    async (
+      clipId: string,
+      videoPath: string,
+      force = false
+    ): Promise<VideoMetadata | undefined> => {
+      // Return cached metadata if available
+      if (force) delete globalMetadataCache[clipId]
+      if (globalMetadataCache[clipId]) {
+        return globalMetadataCache[clipId]
+      }
 
-    // Mark as loading
-    globalLoadingSet.add(clipId)
+      // Skip if already loading
+      if (globalLoadingSet.has(clipId)) {
+        return undefined
+      }
 
-    try {
-      const videoMetadata = await window.electronAPI.getVideoMetadata(videoPath)
+      // Mark as loading
+      globalLoadingSet.add(clipId)
 
-      // Store in global cache
-      globalMetadataCache[clipId] = videoMetadata
+      try {
+        const videoMetadata = await window.electronAPI.getVideoMetadata(videoPath)
 
-      // Update React state (this will trigger re-render)
-      setMetadata({ ...globalMetadataCache })
+        // Store in global cache
+        globalMetadataCache[clipId] = videoMetadata
 
-      return videoMetadata
-    } catch (err) {
-      console.error(`[VideoMetadata] Failed to fetch for ${clipId}:`, err)
-      return undefined
-    } finally {
-      globalLoadingSet.delete(clipId)
-    }
-  }
+        // Update React state (this will trigger re-render)
+        setMetadata({ ...globalMetadataCache })
+
+        return videoMetadata
+      } catch (err) {
+        console.error(`[VideoMetadata] Failed to fetch for ${clipId}:`, err)
+        return undefined
+      } finally {
+        globalLoadingSet.delete(clipId)
+      }
+    },
+    []
+  )
 
   const formatDuration = (seconds: number): string => {
     const mins = Math.floor(seconds / 60)
@@ -87,6 +104,7 @@ export const useVideoMetadata = (): UseVideoMetadataReturn => {
   return {
     metadata,
     fetchMetadata,
+    seedMetadata,
     formatDuration,
     formatResolution,
   }

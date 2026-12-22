@@ -7,13 +7,12 @@ import {
   protocol,
   Menu,
   nativeImage,
-  Tray,
   Rectangle,
   screen,
   safeStorage,
-  Notification,
 } from 'electron'
 import { dirname, join, basename, resolve, relative, isAbsolute } from 'path'
+import { pathToFileURL } from 'url'
 import {
   readFile,
   writeFile,
@@ -23,16 +22,46 @@ import {
   mkdir,
   unlink as fsUnlinkAsync,
   rename,
+  copyFile,
 } from 'fs/promises'
 import { existsSync, readFileSync, createWriteStream, createReadStream } from 'fs'
 import { request as httpsRequest } from 'https'
 import ffmpeg from 'fluent-ffmpeg'
-import { spawn, execSync, execFile } from 'child_process'
+import { execFile, type ChildProcess } from 'child_process'
+import { constants as osConstants, cpus, setPriority } from 'os'
 import { promisify } from 'util'
 import { cleanupOrphanedCache, getCacheStats, formatBytes } from './cleanup'
+import {
+  exportEncoderChain,
+  exportEncoderOptions,
+  exportThreads,
+  gpuVendorsFromInfo,
+  type ExportEncoder,
+  type GpuVendor,
+} from './exportEncoders'
 import { exportPreviewTemplate } from './exportPreviewTemplate'
-import chokidar from 'chokidar'
+import {
+  isAtFloor,
+  longestDuration,
+  planBitrate,
+  stepDown,
+  type BitratePlan,
+  type ExportShape,
+} from './exportSize'
 import { removeFileWithRetry } from './fileRemoval'
+import { ClipsWatcher } from './clipsWatcher'
+import { GpuMode, STABLE_AFTER_MS } from './gpuMode'
+import { readMp4Info } from './mp4Info'
+import { VideoMetadataCache, type VideoMetadata } from './videoMetadata'
+import {
+  isRecorderRunning,
+  readRecorderStatus,
+  repairStartWithWindows,
+  restartRecorder,
+  setStartWithWindows,
+  startRecorder,
+  watchRecorderStatus,
+} from './recorder'
 
 const thumbnailLogPath = join(app.getPath('userData'), 'thumbnail.log')
 const execFileAsync = promisify(execFile)
@@ -67,12 +96,6 @@ const dragIconPaths = [
 
 const dragIconPath = dragIconPaths.find(p => existsSync(p)) || dragIconPaths[0]
 
-const trayIconPaths = [
-  join(process.resourcesPath, 'tray.ico'),
-  join(appDir, '..', '..', 'public', 'icons', 'tray.ico'),
-  ...dragIconPaths,
-]
-
 if (process.platform === 'win32') {
   app.setAppUserModelId('com.clipvault.editor')
 }
@@ -103,9 +126,6 @@ function resolveWindowIcon(): Electron.NativeImage | undefined {
   return icon
 }
 
-// Disable hardware acceleration to prevent GPU crashes
-app.disableHardwareAcceleration()
-
 // Handle uncaught errors to prevent crashes
 process.on('uncaughtException', error => {
   console.error('Uncaught Exception:', error)
@@ -115,224 +135,60 @@ process.on('unhandledRejection', (reason, promise) => {
   console.error('Unhandled Rejection at:', promise, 'reason:', reason)
 })
 
-// Disable hardware acceleration BEFORE app is ready (must be called before app is ready)
-app.disableHardwareAcceleration()
-
 // Keep references to prevent garbage collection
 let mainWindow: BrowserWindow | null = null
-let tray: Tray | null = null
 let isQuitting = false
-let shouldDestroyTrayOnQuit = true
-let trayHidden = false
 let suppressFileWatcher = false
-let backendProcess: ReturnType<typeof spawn> | null = null
-let backendStatus: 'stopped' | 'starting' | 'running' = 'stopped'
-let captureState: 'starting' | 'ready' | 'waiting' | 'waiting-game' = 'starting'
-let capturedGame = ''
 
-function getBackendStatusLabel(): string {
-  if (backendStatus === 'running') {
-    if (captureState === 'waiting-game') return 'Capture: Waiting for a game'
-    if (captureState === 'waiting') return 'Capture: Waiting for the selected window or display'
-    if (captureState === 'starting') return 'Capture: Starting...'
-    return capturedGame ? `Capture: Recording ${capturedGame}` : 'Service: Running'
-  }
+// Requests from the window that are still being worked on, such as an export.
+// ClipVault does not exit in the middle of one, even with its window closed.
+let runningRequests = 0
+const registerHandler = ipcMain.handle.bind(ipcMain)
+ipcMain.handle = (channel, listener) =>
+  registerHandler(channel, async (event, ...args) => {
+    runningRequests += 1
+    try {
+      return await listener(event, ...args)
+    } finally {
+      runningRequests -= 1
+    }
+  })
 
-  if (backendStatus === 'starting') {
-    return 'Service: Starting...'
-  }
+// Closing the window frees everything it used; the recorder carries on by
+// itself. A short delay makes opening it again right away instant.
+const EXIT_DELAY_MS = 60_000
+// The portable version runs from a temporary folder that Windows clears as soon
+// as this process ends, so it has to outlive its recorder.
+const isPortable = Boolean(process.env.PORTABLE_EXECUTABLE_FILE)
+let exitTimer: NodeJS.Timeout | null = null
 
-  return 'Service: Not Running'
-}
-
-function getAppStatusLabel(): string {
-  return mainWindow ? 'App: Running' : 'App: Exited'
-}
-
-function shouldKeepTrayAlive(): boolean {
-  return Boolean(mainWindow) || backendStatus !== 'stopped'
-}
-
-function updateTrayVisibility(): void {
-  if (!tray) {
-    return
-  }
-
-  if (trayHidden || !shouldKeepTrayAlive()) {
-    destroyTray()
-    return
-  }
-
-  updateTrayPresentation()
+function exitWhenIdle(): void {
+  if (exitTimer) clearTimeout(exitTimer)
+  exitTimer = setTimeout(() => {
+    exitTimer = null
+    if (mainWindow?.isVisible()) return
+    // An export preview is a window of its own and can stay open for longer.
+    if (runningRequests > 0 || BrowserWindow.getAllWindows().some(window => window.isVisible())) {
+      exitWhenIdle()
+    } else if (isPortable && isRecorderRunning()) {
+      mainWindow?.destroy()
+      exitWhenIdle()
+    } else {
+      app.quit()
+    }
+  }, EXIT_DELAY_MS)
 }
 
 function showMainWindow(): void {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) {
-      mainWindow.restore()
-    }
-    mainWindow.show()
-    mainWindow.focus()
+  if (exitTimer) clearTimeout(exitTimer)
+  exitTimer = null
+  if (!mainWindow) {
+    void createWindow()
     return
   }
-
-  void createWindow()
-}
-
-function ensureTray(): void {
-  if (tray || trayHidden) {
-    return
-  }
-
-  createTray()
-}
-
-function destroyTray(): void {
-  if (!tray) {
-    return
-  }
-
-  tray.destroy()
-  tray = null
-}
-
-async function startBackendWithTray(): Promise<boolean> {
-  const { backendPath, backendLogPath } = getBackendPaths()
-
-  if (!existsSync(backendPath)) {
-    console.warn('Backend executable not found:', backendPath)
-    return false
-  }
-
-  try {
-    console.log('Starting backend with tray from:', backendPath)
-    const logStream = createWriteStream(backendLogPath, { flags: 'a' })
-    logStream.write(`\n--- Backend tray handoff at ${new Date().toISOString()} ---\n`)
-    logStream.end()
-
-    const backendProc = spawn(backendPath, [], {
-      detached: true,
-      stdio: 'ignore',
-    })
-
-    backendProc.unref()
-    return true
-  } catch (error) {
-    console.error('Failed to start backend with tray:', error)
-    return false
-  }
-}
-
-async function exitApp(): Promise<void> {
-  if (backendStatus !== 'stopped') {
-    killBackend()
-    await new Promise(resolve => setTimeout(resolve, 1000))
-
-    const handedOff = await startBackendWithTray()
-    if (!handedOff) {
-      const restarted = startBackend()
-      dialog.showMessageBoxSync({
-        type: 'error',
-        title: 'ClipVault Error',
-        message: 'Failed to exit the app cleanly',
-        detail: restarted
-          ? 'ClipVault could not hand tray ownership back to the service, so the app was left running.'
-          : 'ClipVault could not hand tray ownership back to the service and failed to restart it. The app was left running without the service.',
-      })
-      return
-    }
-  }
-
-  shouldDestroyTrayOnQuit = false
-  isQuitting = true
-  app.quit()
-}
-
-function exitService(): void {
-  killBackend()
-  ensureTray()
-  updateTrayVisibility()
-}
-
-function startService(): void {
-  if (backendStatus !== 'stopped') {
-    return
-  }
-
-  ensureTray()
-  startBackend()
-}
-
-function hideTrayIcon(): void {
-  trayHidden = true
-  destroyTray()
-}
-
-function updateTrayPresentation(): void {
-  if (!tray) {
-    return
-  }
-
-  const appStatusLabel = getAppStatusLabel()
-  const backendStatusLabel = getBackendStatusLabel()
-  tray.setToolTip(`ClipVault\n${appStatusLabel}\n${backendStatusLabel}`)
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      {
-        label: appStatusLabel,
-        enabled: false,
-      },
-      {
-        label: backendStatusLabel,
-        enabled: false,
-      },
-      { type: 'separator' },
-      {
-        label: 'Open ClipVault',
-        click: () => {
-          showMainWindow()
-        },
-      },
-      {
-        label: 'Start Service',
-        enabled: backendStatus === 'stopped',
-        click: () => {
-          startService()
-        },
-      },
-      {
-        label: 'Open Clips Folder',
-        click: async () => {
-          const clipsFolder = getClipsPath()
-          if (!existsSync(clipsFolder)) {
-            await mkdir(clipsFolder, { recursive: true })
-          }
-          await shell.openPath(clipsFolder)
-        },
-      },
-      { type: 'separator' },
-      {
-        label: 'Exit App',
-        enabled: Boolean(mainWindow),
-        click: () => {
-          void exitApp()
-        },
-      },
-      {
-        label: 'Exit Service',
-        enabled: backendStatus !== 'stopped',
-        click: () => {
-          exitService()
-        },
-      },
-      {
-        label: 'Hide Tray Icon',
-        click: () => {
-          hideTrayIcon()
-        },
-      },
-    ])
-  )
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
 }
 
 type WindowState = {
@@ -428,183 +284,21 @@ function saveWindowStateImmediate(): void {
 }
 
 // Backend paths
-const getBackendPaths = () => {
-  const inProduction = !isDev
-  return {
-    backendPath: inProduction
-      ? join(process.resourcesPath, 'bin', 'ClipVault.exe')
-      : join(appDir, '..', '..', '..', 'bin', 'ClipVault.exe'),
-    backendLogPath: inProduction
-      ? join(process.resourcesPath, 'bin', 'clipvault.log')
-      : join(appDir, '..', '..', '..', 'bin', 'clipvault.log'),
-  }
-}
+const getBackendPaths = () => ({
+  backendPath: isDev
+    ? join(appDir, '..', '..', '..', 'bin', 'ClipVault.exe')
+    : join(process.resourcesPath, 'bin', 'ClipVault.exe'),
+})
 
-// Start backend process
-function startBackend(): boolean {
-  const { backendPath, backendLogPath } = getBackendPaths()
-  const backendArgs = ['--background']
-
-  if (!existsSync(backendPath)) {
-    console.warn('Backend executable not found:', backendPath)
-    dialog.showMessageBoxSync({
-      type: 'error',
-      title: 'ClipVault Error',
-      message: 'Backend executable not found',
-      detail: `Path: ${backendPath}\n\nPlease reinstall ClipVault.`,
-    })
-    return false
-  }
-
-  try {
-    backendStatus = 'starting'
-    captureState = 'starting'
-    capturedGame = ''
-    updateTrayVisibility()
-    console.log('Spawning backend from:', backendPath)
-    console.log('Backend log path:', backendLogPath)
-
-    const logStream = createWriteStream(backendLogPath, { flags: 'a' })
-    logStream.write(`\n--- Backend started at ${new Date().toISOString()} ---\n`)
-
-    const backendProc = spawn(backendPath, backendArgs, {
-      detached: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-
-    let stdoutPending = ''
-    backendProc.stdout.on('data', data => {
-      stdoutPending += data.toString()
-      const lines = stdoutPending.split(/\r?\n/)
-      stdoutPending = lines.pop() ?? ''
-      for (const line of lines) {
-        if (
-          line === '[CAPTURE_STATE]ready' ||
-          line === '[CAPTURE_STATE]waiting' ||
-          line === '[CAPTURE_STATE]waiting-game'
-        ) {
-          captureState = line.endsWith('ready')
-            ? 'ready'
-            : line.endsWith('waiting-game')
-              ? 'waiting-game'
-              : 'waiting'
-          updateTrayVisibility()
-        } else if (line.startsWith('[CAPTURE_GAME]')) {
-          capturedGame = line.slice('[CAPTURE_GAME]'.length)
-          updateTrayVisibility()
-        } else if (line.startsWith('[CAPTURE_SAVE_FAILED]')) {
-          new Notification({
-            title: 'Clip not saved',
-            body: line.slice('[CAPTURE_SAVE_FAILED]'.length),
-          }).show()
-        }
-      }
-      const text = data.toString().trim()
-      if (text) {
-        logStream.write(`[STDOUT] ${text}\n`)
-      }
-    })
-
-    backendProc.stderr.on('data', data => {
-      const text = data.toString().trim()
-      if (text) {
-        logStream.write(`[STDERR] ${text}\n`)
-        console.error('[Backend stderr]', text)
-      }
-    })
-
-    backendProc.on('error', error => {
-      console.error('Backend spawn error:', error)
-      backendStatus = 'stopped'
-      if (backendProcess === backendProc) {
-        backendProcess = null
-      }
-      updateTrayVisibility()
-      logStream.write(`[ERROR] Spawn error: ${error}\n`)
-      logStream.end()
-    })
-
-    backendProc.on('exit', (code, signal) => {
-      console.log(`Backend exited with code ${code} and signal ${signal}`)
-      logStream.write(`--- Backend exited: code=${code}, signal=${signal} ---\n`)
-      logStream.end()
-      backendStatus = 'stopped'
-      if (backendProcess === backendProc) {
-        backendProcess = null
-      }
-      updateTrayVisibility()
-    })
-
-    console.log('Backend spawned with PID:', backendProc.pid)
-    backendProcess = backendProc
-    backendStatus = 'running'
-    updateTrayVisibility()
-
-    backendProc.unref()
-    return true
-  } catch (error) {
-    console.error('Failed to start backend:', error)
-    backendStatus = 'stopped'
-    updateTrayVisibility()
-    dialog.showMessageBoxSync({
-      type: 'error',
-      title: 'ClipVault Error',
-      message: 'Failed to start backend',
-      detail: String(error),
-    })
-    return false
-  }
-}
-
-function requestBackendStartIfNeeded(): void {
-  if (backendStatus !== 'stopped') {
-    return
-  }
-
-  console.log('Attempting to start backend...')
-  startBackend()
-}
-
-// Kill backend process
-function killBackend(): boolean {
-  if (!backendProcess) {
-    // Try to find and kill any existing ClipVault.exe processes (backend only)
-    try {
-      execSync('taskkill /F /IM ClipVault.exe /FI "WINDOWTITLE eq ClipVault"', {
-        stdio: 'ignore',
-      })
-      console.log('Killed existing backend processes')
-      backendStatus = 'stopped'
-      updateTrayVisibility()
-      return true
-    } catch {
-      // No processes found or already killed
-      return false
-    }
-  }
-
-  try {
-    console.log('Killing backend process with PID:', backendProcess.pid)
-    backendProcess.kill()
-    backendProcess = null
-    backendStatus = 'stopped'
-    updateTrayVisibility()
-    return true
-  } catch (error) {
-    console.error('Failed to kill backend:', error)
-    return false
-  }
-}
-
-// Restart backend process
-async function restartBackend(): Promise<boolean> {
-  console.log('Restarting backend...')
-  killBackend()
-
-  // Wait a moment for the process to fully terminate
-  await new Promise(resolve => setTimeout(resolve, 1000))
-
-  return startBackend()
+async function ensureRecorder(): Promise<void> {
+  const { backendPath } = getBackendPaths()
+  if (await startRecorder(backendPath)) return
+  dialog.showMessageBoxSync({
+    type: 'error',
+    title: 'ClipVault cannot record',
+    message: 'The ClipVault recorder could not be started',
+    detail: `Path: ${backendPath}\n\nReinstalling ClipVault usually fixes this. Your clips are not affected.`,
+  })
 }
 
 // App configuration
@@ -620,8 +314,47 @@ const getSettingsPath = (): string => {
   return join(appDataPath, 'ClipVault', 'settings.json')
 }
 
+// Draw with the graphics card unless the user, the command line (--disable-gpu) or this PC's crash
+// record says otherwise. Must run before the app is ready.
+const readHardwareAccelerationSetting = (): boolean => {
+  try {
+    return JSON.parse(readFileSync(getSettingsPath(), 'utf-8')).ui?.hardware_acceleration !== false
+  } catch {
+    return true
+  }
+}
+const gpuMode = new GpuMode(
+  join(app.getPath('userData'), 'gpu-state.json'),
+  app.getVersion(),
+  !app.commandLine.hasSwitch('disable-gpu') && readHardwareAccelerationSetting()
+)
+if (!gpuMode.hardware) {
+  app.disableHardwareAcceleration()
+}
+app.on('child-process-gone', (_event, details) => {
+  if (details.type !== 'GPU' || details.reason === 'clean-exit' || details.reason === 'killed') {
+    return
+  }
+  console.error('GPU process crashed!', details)
+  gpuMode.crashed()
+})
+app.on('before-quit', () => gpuMode.settle(false))
+
 // Default clips path - single source of truth for fallback
-const defaultClipsPath = join(app.getPath('videos'), 'ClipVault')
+// OneDrive can take over the Videos folder. Uploading every clip and evicting
+// it from disk later is not what anyone expects from a clip recorder.
+const defaultClipsPath = (() => {
+  const videos = app.getPath('videos')
+  const oneDrives = [
+    process.env.OneDrive,
+    process.env.OneDriveConsumer,
+    process.env.OneDriveCommercial,
+  ]
+  const synced = oneDrives.some(
+    folder => folder && resolve(videos).toLowerCase().startsWith(resolve(folder).toLowerCase())
+  )
+  return join(synced ? app.getPath('home') : videos, 'ClipVault')
+})()
 
 // Get clips path from settings file
 function getClipsPath(): string {
@@ -657,55 +390,6 @@ const ffprobePath = isDev
   ? join(appDir, '..', '..', '..', 'bin', 'ffprobe.exe')
   : join(process.resourcesPath, 'bin', 'ffprobe.exe')
 
-async function readStartupRegistryValue(runKey: string, keyName: string): Promise<string | null> {
-  try {
-    const { stdout } = await execFileAsync('reg', ['query', runKey, '/v', keyName], {
-      windowsHide: true,
-    })
-    const valueLine = stdout
-      .split(/\r?\n/)
-      .find(line => line.trim().startsWith(keyName) && line.includes('REG_'))
-
-    if (!valueLine) {
-      return null
-    }
-
-    const match = valueLine.match(/\bREG_\w+\b\s+(.*)$/)
-    return match ? match[1].trim() : null
-  } catch {
-    return null
-  }
-}
-
-async function updateStartupRegistryValue(
-  runKey: string,
-  keyName: string,
-  value: string | null
-): Promise<void> {
-  if (value != null) {
-    await execFileAsync('reg', ['add', runKey, '/v', keyName, '/t', 'REG_SZ', '/d', value, '/f'], {
-      windowsHide: true,
-    })
-    console.log('[Startup] Added ClipVault to Windows startup (background mode)')
-    return
-  }
-
-  try {
-    await execFileAsync('reg', ['delete', runKey, '/v', keyName, '/f'], { windowsHide: true })
-    console.log('[Startup] Removed ClipVault from Windows startup')
-  } catch (deleteError) {
-    try {
-      await execFileAsync('reg', ['query', runKey, '/v', keyName], { windowsHide: true })
-      throw deleteError
-    } catch (queryError) {
-      if (queryError === deleteError) {
-        throw deleteError
-      }
-      console.log('[Startup] Startup registry entry was already absent')
-    }
-  }
-}
-
 console.log('FFmpeg paths:', { isDev, ffmpegPath, ffprobePath })
 
 if (existsSync(ffmpegPath)) {
@@ -729,11 +413,9 @@ console.log('Config:', {
   userData: app.getPath('userData'),
 })
 
-// Check if running in startup mode (no window, just backend)
+// Versions up to 2.0.1 registered this window to start with Windows. Now that
+// only means starting the recorder.
 const isStartupMode = process.argv.includes('--startup')
-const launchedFromBackendTray = process.argv.includes('--from-backend-tray')
-console.log('[Main] Startup mode:', isStartupMode)
-console.log('[Main] Launched from backend tray:', launchedFromBackendTray)
 const isWinUnpackedBuild = !isDev && process.execPath.toLowerCase().includes('\\win-unpacked\\')
 let unpackedBuildWarningShown = false
 
@@ -744,36 +426,10 @@ if (!gotTheLock) {
   console.log('Another instance is already running. Quitting.')
   app.quit()
 } else {
-  // When a second instance tries to run, focus the existing window AND ensure backend is running
+  // Opening ClipVault again shows this window and brings back an exited recorder.
   app.on('second-instance', (_, commandLine) => {
-    console.log('Second instance detected, focusing existing window and checking backend')
-
-    // If no window exists (startup mode), create one
-    if (!mainWindow && !commandLine.includes('--startup')) {
-      console.log('Second instance: Creating window (was in startup mode)')
-      createWindow()
-    } else if (mainWindow) {
-      if (mainWindow.isMinimized()) {
-        mainWindow.restore()
-      }
-      mainWindow.show()
-      mainWindow.focus()
-    }
-
-    // Try to start backend again (in case it was stopped)
-    const inProduction = !isDev
-    const backendPath = inProduction
-      ? join(process.resourcesPath, 'bin', 'ClipVault.exe')
-      : join(appDir, '..', '..', '..', 'bin', 'ClipVault.exe')
-
-    if (backendStatus === 'stopped' && existsSync(backendPath)) {
-      try {
-        console.log('Second instance: Starting backend through shared path')
-        requestBackendStartIfNeeded()
-      } catch (error) {
-        console.error('Second instance: Failed to start backend:', error)
-      }
-    }
+    if (!commandLine.includes('--startup')) showMainWindow()
+    void ensureRecorder()
   })
 }
 
@@ -790,51 +446,9 @@ protocol.registerSchemesAsPrivileged([
   },
 ])
 
-// Backend configuration loader
-// Create system tray icon
-function createTray(): void {
-  console.log('Creating tray icon...')
-
-  // Try to load an icon
-  let icon: Electron.NativeImage | undefined
-  const trayIconPath = trayIconPaths.find(p => existsSync(p))
-  if (trayIconPath) {
-    icon = nativeImage.createFromPath(trayIconPath)
-    if (icon.isEmpty()) {
-      icon = undefined
-    }
-  }
-
-  // Use default icon if custom one not found
-  if (!icon) {
-    icon = nativeImage.createFromPath(join(appDir, '..', 'renderer', 'favicon.ico'))
-    if (icon?.isEmpty()) {
-      icon = undefined
-    }
-  }
-
-  tray = new Tray(icon || nativeImage.createEmpty())
-  trayHidden = false
-  updateTrayPresentation()
-
-  tray.on('click', () => {
-    showMainWindow()
-  })
-
-  tray.on('double-click', () => {
-    showMainWindow()
-  })
-
-  tray.on('right-click', () => {
-    updateTrayPresentation()
-    tray?.popUpContextMenu()
-  })
-
-  console.log('Tray icon created')
-}
-
 async function createWindow() {
   console.log('Creating main window...')
+  gpuMode.begin()
   const windowIcon = resolveWindowIcon()
   const savedWindowState = readWindowState()
   const useSavedBounds = savedWindowState?.bounds && isBoundsVisible(savedWindowState.bounds)
@@ -916,14 +530,8 @@ async function createWindow() {
     }
   })
 
-  // Handle GPU process crashes
-  app.on('child-process-gone', (_event, details) => {
-    if (details.type === 'GPU') {
-      console.error('GPU process crashed!', details)
-    }
-  })
-
   mainWindow.once('ready-to-show', () => {
+    setTimeout(() => gpuMode.settle(true), STABLE_AFTER_MS)
     console.log('Window ready to show, showing now...')
     mainWindow?.show()
     mainWindow?.focus()
@@ -939,14 +547,12 @@ async function createWindow() {
     }
   }, 2000)
 
-  // Minimize to tray instead of closing
   mainWindow.on('close', event => {
-    if (!isQuitting && tray && !trayHidden) {
-      event.preventDefault()
-      console.log('Minimizing to tray instead of closing')
-      scheduleWindowStateSave()
-      mainWindow?.hide()
-    }
+    if (isQuitting) return
+    event.preventDefault()
+    saveWindowStateImmediate()
+    mainWindow?.hide()
+    exitWhenIdle()
   })
 
   mainWindow.on('page-title-updated', event => {
@@ -955,9 +561,6 @@ async function createWindow() {
 
   mainWindow.on('closed', () => {
     mainWindow = null
-    // Reset quitting state so a manual window close still leaves the tray active.
-    isQuitting = false
-    updateTrayVisibility()
   })
 
   // F12 to toggle devtools
@@ -1063,6 +666,8 @@ const defaultSettings = {
     capture_window: '',
     capture_cursor: true,
     monitor: 0,
+    monitor_id: '',
+    pause_when_away: true,
   },
   audio: {
     sample_rate: 48000,
@@ -1096,6 +701,7 @@ const defaultSettings = {
     minimize_to_tray: true,
     start_with_windows: false,
     library_hover_preview: true,
+    hardware_acceleration: true,
     first_run_completed: false,
   },
   launcher: {
@@ -1187,6 +793,10 @@ const normalizeSettings = (raw: unknown, fileExists: boolean) => {
 
   if (!/^p[1-7]$/.test(merged.video.nvenc_preset)) {
     merged.video.nvenc_preset = 'p3'
+  }
+
+  if (!['auto', 'nvenc', 'amf', 'qsv', 'x264'].includes(merged.video.encoder)) {
+    merged.video.encoder = 'auto'
   }
 
   if (!['h264', 'av1'].includes(merged.video.codec)) {
@@ -1309,6 +919,10 @@ const normalizeSettings = (raw: unknown, fileExists: boolean) => {
 
   if (typeof merged.ui.library_hover_preview !== 'boolean') {
     merged.ui.library_hover_preview = true
+  }
+
+  if (typeof merged.ui.hardware_acceleration !== 'boolean') {
+    merged.ui.hardware_acceleration = true
   }
 
   if (fileExists && typeof merged.ui.first_run_completed !== 'boolean') {
@@ -1596,7 +1210,42 @@ const persistNormalizedSettings = async (settings: NormalizedSettings): Promise<
   sanitizedSettings.social.youtube.refresh_token = ''
   sanitizedSettings.social.youtube.access_token = ''
 
-  await writeFile(settingsPath, JSON.stringify(sanitizedSettings, null, 2), 'utf-8')
+  // Replace the file in one step and keep the last good one. A power cut in the
+  // middle must not cost anyone their settings.
+  const partialPath = `${settingsPath}.partial`
+  await writeFile(partialPath, JSON.stringify(sanitizedSettings, null, 2), {
+    encoding: 'utf-8',
+    flush: true,
+  })
+  if (await readSettingsFile(settingsPath)) {
+    await copyFile(settingsPath, `${settingsPath}.backup`).catch(error =>
+      console.warn('[Settings] Could not keep a backup:', error)
+    )
+  }
+  await rename(partialPath, settingsPath)
+}
+
+const readSettingsFile = async (path: string): Promise<Record<string, unknown> | null> => {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(path, 'utf-8'))
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+  } catch {
+    return null
+  }
+}
+
+// Brings back the last good settings when the file is unreadable. The recorder
+// refuses to start on a damaged one rather than guess what to record.
+const repairSettings = async (): Promise<void> => {
+  const settingsPath = getSettingsPath()
+  if (!existsSync(settingsPath) || (await readSettingsFile(settingsPath))) return
+  const damagedPath = `${settingsPath}.damaged`
+  await rename(settingsPath, damagedPath)
+  const recovered = await readSettingsFile(`${settingsPath}.backup`)
+  if (recovered) await copyFile(`${settingsPath}.backup`, settingsPath)
+  console.warn(
+    `[Settings] ${recovered ? 'Restored the last good settings' : 'Settings were unreadable'}; kept the damaged file as ${damagedPath}`
+  )
 }
 
 const readNormalizedSettings = async (): Promise<NormalizedSettings> => {
@@ -1698,6 +1347,8 @@ const sanitizeSettingsForRenderer = (settings: NormalizedSettings): NormalizedSe
   safe.social.youtube.refresh_token = ''
   safe.social.youtube.token_expiry = 0
   safe.social.youtube.client_secret = ''
+  // Show the switch as off when the graphics driver turned it off.
+  if (gpuMode.disabledByCrashes) safe.ui.hardware_acceleration = false
   return safe
 }
 
@@ -1945,6 +1596,12 @@ const loadGamesDatabaseFromDisk = async (): Promise<GamesDatabaseResult> => {
 }
 
 const ensureGameAliasMapLoaded = async (): Promise<Map<string, string>> => {
+  // Every library load and autosave comes through here, so only parse the file when it changed.
+  if (cachedGameAliasMap && cachedGameAliasMapSourcePath) {
+    const current = await stat(cachedGameAliasMapSourcePath).catch(() => null)
+    if (current?.mtimeMs === cachedGameAliasMapSourceMtimeMs) return cachedGameAliasMap
+  }
+
   const result = await loadGamesDatabaseFromDisk()
   if (!result.success) {
     return cachedGameAliasMap ?? new Map<string, string>()
@@ -2140,6 +1797,12 @@ ipcMain.handle('settings:save', async (_, settings: unknown) => {
       normalized.ui.first_run_completed = true
     }
 
+    if (gpuMode.disabledByCrashes) {
+      if (normalized.ui.hardware_acceleration) gpuMode.retry()
+      // The switch was off because of the driver, not because the user chose it.
+      else normalized.ui.hardware_acceleration = existingSettings.ui.hardware_acceleration
+    }
+
     // Ensure config directory exists
     if (!existsSync(configDir)) {
       await mkdir(configDir, { recursive: true })
@@ -2173,7 +1836,7 @@ ipcMain.handle('settings:save', async (_, settings: unknown) => {
     const restartRequired =
       JSON.stringify(backendSettings(existingSettings)) !==
       JSON.stringify(backendSettings(normalized))
-    const restarted = restartRequired ? await restartBackend() : false
+    const restarted = restartRequired ? await restartRecorder(getBackendPaths().backendPath) : false
 
     return { success: true, restarted, restartRequired }
   } catch (error) {
@@ -2182,10 +1845,12 @@ ipcMain.handle('settings:save', async (_, settings: unknown) => {
   }
 })
 
+ipcMain.handle('recorder:getStatus', () => readRecorderStatus())
+
 // Restart backend manually
 ipcMain.handle('backend:restart', async () => {
   try {
-    const restarted = await restartBackend()
+    const restarted = await restartRecorder(getBackendPaths().backendPath)
     return { success: true, restarted }
   } catch (error) {
     console.error('Failed to restart backend:', error)
@@ -2196,24 +1861,13 @@ ipcMain.handle('backend:restart', async () => {
 // Set start with Windows
 ipcMain.handle('settings:setStartup', async (_, enabled: boolean) => {
   try {
-    const exePath = process.execPath
-    const keyName = 'ClipVault'
-    const runKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
-    const startupValue = `"${exePath}" --startup`
-    const previousRegistryValue = await readStartupRegistryValue(runKey, keyName)
-
-    await updateStartupRegistryValue(runKey, keyName, enabled ? startupValue : null)
-
+    const undo = await setStartWithWindows(getBackendPaths().backendPath, enabled)
     const settings = await readNormalizedSettings()
     settings.ui.start_with_windows = enabled
     try {
       await persistNormalizedSettings(settings)
     } catch (persistError) {
-      try {
-        await updateStartupRegistryValue(runKey, keyName, previousRegistryValue)
-      } catch (restoreError) {
-        console.error('[Startup] Failed to restore previous startup registry state:', restoreError)
-      }
+      await undo().catch(error => console.error('[Startup] Could not undo the change:', error))
       throw persistError
     }
 
@@ -2226,6 +1880,19 @@ ipcMain.handle('settings:setStartup', async (_, enabled: boolean) => {
 
 // Get monitor information
 ipcMain.handle('system:getMonitors', async () => {
+  // Ask the recorder: Windows and Chromium can number displays differently, and
+  // Chromium reports scaled sizes instead of the pixels that get recorded.
+  try {
+    const { stdout } = await execFileAsync(getBackendPaths().backendPath, ['--list-monitors'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      windowsHide: true,
+    })
+    const monitors: Array<Record<string, unknown>> = JSON.parse(stdout)
+    return monitors.map((monitor, index) => ({ ...monitor, name: `Monitor ${index + 1}` }))
+  } catch (error) {
+    console.warn('Could not list monitors through the recorder:', error)
+  }
   try {
     const displays = screen.getAllDisplays()
     return displays.map((display, index) => ({
@@ -2242,6 +1909,15 @@ ipcMain.handle('system:getMonitors', async () => {
     throw error
   }
 })
+
+// Which GPU makers this PC has, so settings and exports only offer encoders that can exist here
+let gpuVendors: Promise<GpuVendor[]> | null = null
+const getGpuVendors = (): Promise<GpuVendor[]> =>
+  (gpuVendors ??= app.getGPUInfo('basic').then(gpuVendorsFromInfo, error => {
+    console.warn('Could not detect GPUs:', error)
+    return []
+  }))
+ipcMain.handle('system:getGpuVendors', getGpuVendors)
 
 ipcMain.handle('system:getCaptureWindows', async () => {
   const { backendPath } = getBackendPaths()
@@ -2312,6 +1988,24 @@ ipcMain.handle('audio:getApps', async () => {
 })
 
 // Get list of clips
+// Windows lets one process open about 8,000 files at a time.
+async function mapLimited<T, R>(
+  items: T[],
+  limit: number,
+  work: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = new Array(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await work(items[index])
+    }
+  }
+  await Promise.all(Array.from({ length: limit }, worker))
+  return results
+}
+
 ipcMain.handle('clips:getList', async () => {
   try {
     const clipsDir = getClipsPath()
@@ -2334,47 +2028,57 @@ ipcMain.handle('clips:getList', async () => {
     }> = []
     let migratedGameTags = 0
 
-    const files = await readdir(clipsDir)
-    const clips = await Promise.all(
-      files
-        .filter(file => file.endsWith('.mp4'))
-        .map(async filename => {
-          const filePath = join(clipsDir, filename)
-          const stats = await stat(filePath)
-          const clipId = filename.replace('.mp4', '')
-          const metadataPath = join(metadataDir, `${clipId}.json`)
+    const [files, metadataFiles] = await Promise.all([
+      readdir(clipsDir),
+      readdir(metadataDir).then(names => new Set(names.map(name => name.toLowerCase()))),
+      videoMetadataCache.load(),
+    ])
+    const clips = await mapLimited(
+      files.filter(file => file.endsWith('.mp4')),
+      64,
+      async filename => {
+        const filePath = join(clipsDir, filename)
+        const stats = await stat(filePath).catch((error: NodeJS.ErrnoException) => {
+          // Deleted between listing the folder and reading it: leave out that one clip.
+          if (error.code === 'ENOENT') return null
+          throw error
+        })
+        if (!stats) return null
+        const clipId = filename.replace('.mp4', '')
+        const metadataPath = join(metadataDir, `${clipId}.json`)
 
-          let metadata: Record<string, unknown> | null = null
-          try {
-            if (existsSync(metadataPath)) {
-              const content = await readFile(metadataPath, 'utf-8')
-              const parsed = JSON.parse(content)
-              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                const normalized = normalizeGameTagInMetadata(
-                  parsed as Record<string, unknown>,
-                  gameAliasMap
-                )
-                metadata = normalized.metadata
+        let metadata: Record<string, unknown> | null = null
+        try {
+          if (metadataFiles.has(`${clipId}.json`.toLowerCase())) {
+            const content = await readFile(metadataPath, 'utf-8')
+            const parsed = JSON.parse(content)
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              const normalized = normalizeGameTagInMetadata(
+                parsed as Record<string, unknown>,
+                gameAliasMap
+              )
+              metadata = normalized.metadata
 
-                if (normalized.changed && metadata) {
-                  pendingMetadataUpdates.push({ metadataPath, metadata })
-                }
+              if (normalized.changed && metadata) {
+                pendingMetadataUpdates.push({ metadataPath, metadata })
               }
             }
-          } catch (e) {
-            console.error('Failed to read metadata:', e)
           }
+        } catch (e) {
+          console.error('Failed to read metadata:', e)
+        }
 
-          return {
-            id: clipId,
-            filename,
-            path: filePath,
-            size: stats.size,
-            createdAt: stats.birthtime.toISOString(),
-            modifiedAt: stats.mtime.toISOString(),
-            metadata,
-          }
-        })
+        return {
+          id: clipId,
+          filename,
+          path: filePath,
+          size: stats.size,
+          createdAt: stats.birthtime.toISOString(),
+          modifiedAt: stats.mtime.toISOString(),
+          metadata,
+          video: videoMetadataCache.peek(filePath, stats),
+        }
+      }
     )
 
     for (const update of pendingMetadataUpdates) {
@@ -2390,11 +2094,22 @@ ipcMain.handle('clips:getList', async () => {
       console.log(`[METADATA] Migrated ${migratedGameTags} game tags to canonical names`)
     }
 
-    return clips.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    // ISO timestamps sort as text, without parsing two dates per comparison.
+    return clips
+      .filter(clip => clip !== null)
+      .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0))
   } catch (error) {
     console.error('Failed to get clips list:', error)
     throw error
   }
+})
+
+// The library asks this regularly, to notice clips that were added or removed behind its back.
+ipcMain.handle('clips:getPaths', async () => {
+  const clipsDir = getClipsPath()
+  startClipsWatcher(clipsDir)
+  const files = await readdir(clipsDir)
+  return files.filter(file => file.endsWith('.mp4')).map(file => join(clipsDir, file))
 })
 
 // A new or edited clip can be refreshed without rereading the whole library.
@@ -2675,6 +2390,8 @@ function generateClipThumbnail(clipId: string, videoPath: string): Promise<strin
       const url = 'clipvault://thumb/' + encodeURIComponent(clipId + '.jpg')
       if (existsSync(thumbnailPath)) return url
       await mkdir(thumbnailsPath, { recursive: true })
+      // The recorder can be making the same thumbnail, so only ever show finished files.
+      const partialPath = `${thumbnailPath}.partial`
       try {
         await new Promise<void>((resolve, reject) => {
           ffmpeg(expectedVideoPath)
@@ -2690,15 +2407,19 @@ function generateClipThumbnail(clipId: string, videoPath: string): Promise<strin
               '1',
               '-vf',
               'scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2',
+              '-f',
+              'mjpeg',
             ])
-            .output(thumbnailPath)
+            .output(partialPath)
             .on('end', () => resolve())
             .on('error', reject)
             .run()
         })
+        await rename(partialPath, thumbnailPath)
         return url
       } catch (error) {
-        await removeFileWithRetry(thumbnailPath).catch(() => {})
+        await removeFileWithRetry(partialPath).catch(() => {})
+        if (existsSync(thumbnailPath)) return url
         throw error
       }
     })
@@ -2727,7 +2448,7 @@ ipcMain.handle('video:getFileUrl', async (_, filename: string) => {
 
     // Return the file:// URL which the renderer can use directly
     // Note: webSecurity is disabled in the window, so file:// URLs work
-    const fileUrl = `file:///${filePath.replace(/\\/g, '/')}`
+    const fileUrl = pathToFileURL(filePath).href
     console.log('Returning video file URL:', fileUrl)
 
     return { success: true, url: fileUrl, path: filePath }
@@ -2738,33 +2459,43 @@ ipcMain.handle('video:getFileUrl', async (_, filename: string) => {
 })
 
 // Get video metadata (duration, resolution, etc.)
-ipcMain.handle('clips:getVideoMetadata', async (_, videoPath: string) => {
-  try {
-    return new Promise((resolve, reject) => {
-      ffmpeg.ffprobe(videoPath, (err, metadata) => {
-        if (err) {
-          reject(err)
-          return
-        }
+const probeVideo = (videoPath: string): Promise<VideoMetadata> =>
+  new Promise((resolve, reject) => {
+    ffmpeg.ffprobe(videoPath, (err, metadata) => {
+      if (err) {
+        reject(err)
+        return
+      }
 
-        const videoStream = metadata.streams.find(s => s.codec_type === 'video')
-        const audioStreams = metadata.streams.filter(s => s.codec_type === 'audio')
+      const videoStream = metadata.streams.find(s => s.codec_type === 'video')
+      const audioStreams = metadata.streams.filter(s => s.codec_type === 'audio')
 
-        resolve({
-          duration: metadata.format.duration || 0,
-          width: videoStream?.width || 0,
-          height: videoStream?.height || 0,
-          fps: parseFps(
-            typeof videoStream?.r_frame_rate === 'string' ? videoStream.r_frame_rate : undefined
-          ),
-          bitrate: metadata.format.bit_rate || 0,
-          size: metadata.format.size || 0,
-          format: metadata.format.format_name || '',
-          videoCodec: videoStream?.codec_name || '',
-          audioTracks: audioStreams.length,
-        })
+      resolve({
+        duration: metadata.format.duration || 0,
+        width: videoStream?.width || 0,
+        height: videoStream?.height || 0,
+        fps: parseFps(
+          typeof videoStream?.r_frame_rate === 'string' ? videoStream.r_frame_rate : undefined
+        ),
+        bitrate: metadata.format.bit_rate || 0,
+        size: metadata.format.size || 0,
+        format: metadata.format.format_name || '',
+        videoCodec: videoStream?.codec_name || '',
+        audioTracks: audioStreams.length,
+        audioCodecs: audioStreams.map(s => s.codec_name || ''),
       })
     })
+  })
+
+const videoMetadataCache = new VideoMetadataCache(
+  join(app.getPath('userData'), 'video-metadata.json'),
+  // Our own recordings can be read directly. ffprobe costs a 200 MB process for the same answer.
+  async videoPath => (await readMp4Info(videoPath)) ?? (await probeVideo(videoPath))
+)
+
+ipcMain.handle('clips:getVideoMetadata', async (_, videoPath: string) => {
+  try {
+    return await videoMetadataCache.get(videoPath, () => stat(videoPath))
   } catch (error) {
     console.error('Failed to get video metadata:', error)
     throw error
@@ -2776,9 +2507,10 @@ async function preGenerateThumbnails() {
   try {
     const clipsDir = getClipsPath()
     const files = await readdir(clipsDir)
+    const existing = new Set(await readdir(thumbnailsPath).catch(() => []))
     for (const filename of files.filter(file => file.endsWith('.mp4'))) {
       const clipId = filename.slice(0, -4)
-      if (existsSync(ensureSafeClipThumbnailPath(clipId)) || deletingClips.has(clipId)) continue
+      if (existing.has(`${clipId}.jpg`) || deletingClips.has(clipId)) continue
       await generateClipThumbnail(clipId, join(clipsDir, filename)).catch(error =>
         logThumbnail('Pre-generation failed: ' + filename + ': ' + error)
       )
@@ -2791,7 +2523,7 @@ async function preGenerateThumbnails() {
 
 // Watch clips folder for new files and generate thumbnails instantly
 // This is the KEY to fast library loading - thumbnails are ready before you open the Library
-let clipsWatcher: ReturnType<typeof chokidar.watch> | null = null
+let clipsWatcher: ClipsWatcher | null = null
 let watchedClipsPath: string | null = null
 
 function startClipsWatcher(directory = getClipsPath()) {
@@ -2802,61 +2534,46 @@ function startClipsWatcher(directory = getClipsPath()) {
   console.log(`[ClipsWatcher] Watching for new clips in: ${clipsDir}`)
   logThumbnail(`Starting clips watcher on: ${clipsDir}`)
 
-  // Track files being written (recording in progress)
-  const watcher = chokidar.watch(clipsDir, {
-    ignored: /(^|[\/\\])\../, // Ignore hidden files
-    persistent: true,
-    depth: 0,
-    ignoreInitial: true, // Don't fire for existing files
-    awaitWriteFinish: {
-      stabilityThreshold: 1000, // Wait 1s for file size to stabilize (recording complete)
-      pollInterval: 200,
+  const watcher = new ClipsWatcher(clipsDir, {
+    onAdd: async filename => {
+      const filePath = join(clipsDir, filename)
+      if (!suppressFileWatcher) {
+        BrowserWindow.getAllWindows().forEach(window => {
+          window.webContents.send('clips:new', { filename, path: filePath })
+        })
+      }
+
+      try {
+        await generateClipThumbnail(filename.slice(0, -4), filePath)
+      } catch (error) {
+        logThumbnail(`Thumbnail failed: ${filename}: ${String(error)}`)
+      }
+    },
+    onRemove: filename => {
+      if (suppressFileWatcher) return
+      BrowserWindow.getAllWindows().forEach(window => {
+        window.webContents.send('clips:removed', { filename })
+      })
+    },
+    onError: error => {
+      console.error('[ClipsWatcher] Error:', error)
+      logThumbnail(`[Watcher] Error: ${error}`)
+      // The folder went away (deleted, drive unplugged). The next library load starts a new watch.
+      if (clipsWatcher === watcher) {
+        clipsWatcher = null
+        watchedClipsPath = null
+      }
     },
   })
   clipsWatcher = watcher
   watchedClipsPath = clipsDir
-
-  watcher.on('add', async (filePath: string) => {
-    // Only process .mp4 files
-    if (clipsWatcher !== watcher || !filePath.endsWith('.mp4')) return
-
-    const filename = basename(filePath)
-
-    if (!suppressFileWatcher) {
-      BrowserWindow.getAllWindows().forEach(window => {
-        window.webContents.send('clips:new', { filename, path: filePath })
-      })
-    }
-
-    const clipId = filename.slice(0, -4)
-    try {
-      await generateClipThumbnail(clipId, filePath)
-    } catch (error) {
-      logThumbnail(`Thumbnail failed: ${filename}: ${String(error)}`)
-    }
-  })
-
-  watcher.on('unlink', (filePath: string) => {
-    if (clipsWatcher !== watcher || !filePath.endsWith('.mp4') || suppressFileWatcher) return
-
-    const filename = basename(filePath)
-    BrowserWindow.getAllWindows().forEach(window => {
-      window.webContents.send('clips:removed', { filename })
-    })
-  })
-
-  watcher.on('error', error => {
-    console.error('[ClipsWatcher] Error:', error)
-    logThumbnail(`[Watcher] Error: ${error}`)
-  })
 }
 
 function stopClipsWatcher() {
   if (clipsWatcher) {
-    const watcher = clipsWatcher
+    clipsWatcher.close()
     clipsWatcher = null
     watchedClipsPath = null
-    void watcher.close().catch(error => console.error('[ClipsWatcher] Failed to close:', error))
     console.log('[ClipsWatcher] Stopped')
   }
 }
@@ -4205,6 +3922,8 @@ type ExtractAudioTracksOptions = {
   trackIndices?: number[]
 }
 
+const RECENTLY_WRITTEN_MS = 10_000
+
 const waitForStableFileSize = async (
   filePath: string,
   attempts = 6,
@@ -4336,18 +4055,16 @@ async function extractAudioTracks(
       }
     }
 
-    await waitForStableFileSize(canonicalVideoPath)
+    // Only a clip that was written moments ago can still be growing.
+    if (Date.now() - videoStats.mtimeMs < RECENTLY_WRITTEN_MS) {
+      await waitForStableFileSize(canonicalVideoPath)
+    }
     signal.throwIfAborted()
-    // Get video metadata to check audio tracks
-    const metadata = await new Promise<ffmpeg.FfprobeData>((resolve, reject) => {
-      ffmpeg.ffprobe(canonicalVideoPath, (err, data) => {
-        if (err) reject(err)
-        else resolve(data)
-      })
-    })
-
-    const audioStreams = metadata.streams.filter(s => s.codec_type === 'audio')
-    const maxTracks = Math.min(audioStreams.length, 6)
+    const expectedVideoPath = ensureSafeClipVideoPath(clipId)
+    const { audioCodecs } = await videoMetadataCache.get(expectedVideoPath, () =>
+      stat(expectedVideoPath)
+    )
+    const maxTracks = Math.min(audioCodecs.length, 6)
     results.trackCount = maxTracks
     signal.throwIfAborted()
 
@@ -4355,20 +4072,33 @@ async function extractAudioTracks(
       ? requestedIndices.filter(track => track >= 1 && track <= maxTracks)
       : Array.from({ length: maxTracks }, (_, idx) => idx + 1)
 
-    const extractTrack = async (streamIndex: number, outputPath: string): Promise<void> => {
+    // One pass over the file writes every missing track, instead of reading it once per track.
+    const missing = targetTracks
+      .map(track => ({ track, outputPath: ensureSafeClipAudioCachePath(clipId, track) }))
+      .filter(({ outputPath }) => forceReextract || !existsSync(outputPath))
+      .map(entry => ({
+        ...entry,
+        partialPath: entry.outputPath.replace(/\.m4a$/, '.partial.m4a'),
+      }))
+
+    if (missing.length > 0) {
       signal.throwIfAborted()
-      const partialPath = outputPath.replace(/\.m4a$/, '.partial.m4a')
       try {
         await new Promise<void>((resolve, reject) => {
-          const copy = audioStreams[streamIndex].codec_name === 'aac'
-          const command = ffmpeg(canonicalVideoPath).outputOptions([
-            `-map 0:a:${streamIndex}`,
-            '-vn',
-            '-copyts',
-            '-start_at_zero',
-            ...(copy ? ['-c:a copy'] : ['-c:a aac', '-b:a 128k', '-threads 1']),
-            '-movflags +faststart',
-          ])
+          const command = ffmpeg(canonicalVideoPath)
+          for (const { track, partialPath } of missing) {
+            const copy = audioCodecs[track - 1] === 'aac'
+            command
+              .output(partialPath)
+              .outputOptions([
+                `-map 0:a:${track - 1}`,
+                '-vn',
+                '-copyts',
+                '-start_at_zero',
+                ...(copy ? ['-c:a copy'] : ['-c:a aac', '-b:a 128k', '-threads 1']),
+                '-movflags +faststart',
+              ])
+          }
           const abort = () => command.kill('SIGKILL')
           command.on('start', () => {
             if (signal.aborted) abort()
@@ -4383,21 +4113,20 @@ async function extractAudioTracks(
               reject(err)
             })
           signal.addEventListener('abort', abort, { once: true })
-          command.save(partialPath)
+          command.run()
         })
         signal.throwIfAborted()
-        await deleteIfExists(outputPath)
-        await rename(partialPath, outputPath)
+        for (const { outputPath, partialPath } of missing) {
+          await deleteIfExists(outputPath)
+          await rename(partialPath, outputPath)
+        }
       } finally {
-        await deleteIfExists(partialPath)
+        await Promise.all(missing.map(({ partialPath }) => deleteIfExists(partialPath)))
       }
     }
 
     for (const track of targetTracks) {
       const cachePath = ensureSafeClipAudioCachePath(clipId, track)
-      if (forceReextract || !existsSync(cachePath)) {
-        await extractTrack(track - 1, cachePath)
-      }
       const url = await trackUrl(track, cachePath)
       results.tracks![track] = url
       if (track === 1) results.track1 = url
@@ -4491,16 +4220,18 @@ ipcMain.handle(
         throw new Error(`Invalid export range: ${trimStart} - ${trimEnd}`)
       }
 
-      // Probe actual audio stream count so we never map out-of-range streams.
-      const probedStreamCount = await new Promise<number>(resolveProbe => {
-        ffmpeg.ffprobe(clipPath, (err, data) => {
-          if (err || !data?.streams) {
-            resolveProbe(6)
-            return
-          }
-          resolveProbe(data.streams.filter(s => s.codec_type === 'audio').length)
-        })
+      // Probe the audio streams so we never map one that is missing, and the picture size
+      const streams = await new Promise<ffmpeg.FfprobeStream[]>(resolveProbe => {
+        ffmpeg.ffprobe(clipPath, (err, data) => resolveProbe((!err && data?.streams) || []))
       })
+      const probedStreamCount =
+        streams.length > 0 ? streams.filter(s => s.codec_type === 'audio').length : 6
+      const videoStream = streams.find(s => s.codec_type === 'video')
+      const [rate, scale] = (videoStream?.r_frame_rate ?? '60/1').split('/').map(Number)
+      const requestedShape: ExportShape = {
+        height: Number(exportResolution?.split('x')[1]) || videoStream?.height || 1080,
+        fps: exportFps ?? (Math.round(rate / (scale || 1)) || 60),
+      }
 
       const requestedAudioTracks: Array<{ streamIndex: number; volume: number }> =
         Array.isArray(audioTracks) && audioTracks.length > 0
@@ -4535,22 +4266,12 @@ ipcMain.handle(
       // Build full output path
       const outputPath = join(exportedClipsPath, exportFilename)
 
-      // Calculate a conservative bitrate budget when an upper size is requested.
-      let videoBitrate: number | null = null
-      let audioBitrate = 128
-      let useTargetSize = false
-      let targetSizeBytes: number | null = null
-      if (typeof targetSizeMB === 'number' && targetSizeMB > 0 && duration > 0) {
-        targetSizeBytes = Math.floor(targetSizeMB * 1024 * 1024)
-        const totalBitrate = Math.floor((targetSizeBytes * 8 * 0.88) / duration / 1000)
-        const hasAudio = requestedAudioTracks.length > 0
-        audioBitrate = !hasAudio ? 0 : totalBitrate >= 900 ? 128 : totalBitrate >= 500 ? 96 : 64
-        videoBitrate = Math.max(totalBitrate - audioBitrate, 100)
-        useTargetSize = true
-        console.log(
-          `Target size: ${targetSizeMB}MB, Duration: ${duration}s, Video bitrate: ${videoBitrate}kbps, Audio bitrate: ${audioBitrate}kbps`
-        )
-      }
+      const hasAudio = requestedAudioTracks.length > 0
+      const targetSizeBytes =
+        typeof targetSizeMB === 'number' && targetSizeMB > 0
+          ? Math.floor(targetSizeMB * 1024 * 1024)
+          : null
+      const useTargetSize = targetSizeBytes !== null
 
       // AV1 is offered for compressed sharing exports. Original mode remains a
       // stream copy so users never pay for an unexpected transcode.
@@ -4558,12 +4279,10 @@ ipcMain.handle(
         useTargetSize && exportCodec === 'av1' ? 'av1' : 'h264'
       const needsReencode = useTargetSize || !!exportFps || !!exportResolution
       const settings = await readNormalizedSettings()
-      let selectedEncoder: 'nvenc' | 'x264' =
-        outputVideoCodec === 'av1'
-          ? 'nvenc'
-          : needsReencode && settings.video.encoder !== 'x264'
-            ? 'nvenc'
-            : 'x264'
+      // null copies the recorded video without encoding it again
+      const encoders: Array<ExportEncoder | null> = needsReencode
+        ? exportEncoderChain(outputVideoCodec, await getGpuVendors(), settings.video.encoder)
+        : [null]
 
       const removePartialOutput = async () => {
         if (existsSync(outputPath)) {
@@ -4571,12 +4290,29 @@ ipcMain.handle(
         }
       }
 
-      const runExport = (encoder: 'nvenc' | 'x264', requestedVideoBitrate: number | null) =>
+      const threads = exportThreads(cpus().length)
+      type ExportPass = {
+        encoder: ExportEncoder | null
+        bitrates: BitratePlan | null
+        shape: ExportShape
+        sample?: { start: number; length: number }
+      }
+      const runFfmpeg = ({ encoder, bitrates, shape, sample }: ExportPass, gpuDecode: boolean) =>
         new Promise<void>((resolve, reject) => {
-          const command = ffmpeg(clipPath).seekInput(trimStart).duration(duration)
+          const command = ffmpeg(clipPath)
+            .seekInput(sample?.start ?? trimStart)
+            .inputOptions([
+              ...(gpuDecode ? ['-hwaccel', 'd3d11va'] : []),
+              '-threads',
+              String(threads),
+            ])
+            .duration(sample?.length ?? duration)
 
           // Build video filter chain for fps/resolution changes
           const videoFilters: string[] = []
+          if (exportFps || shape.fps < requestedShape.fps) {
+            videoFilters.push(`fps=${shape.fps}`)
+          }
           if (exportResolution) {
             const [w, h] = exportResolution.split('x')
             if (w && h && !isNaN(Number(w)) && !isNaN(Number(h))) {
@@ -4585,81 +4321,19 @@ ipcMain.handle(
               )
             }
           }
-          if (exportFps) {
-            videoFilters.push(`fps=${exportFps}`)
+          if (shape.height < requestedShape.height) {
+            videoFilters.push(`scale=-2:${shape.height}`)
           }
 
           const hasVideoFilters = videoFilters.length > 0
           const needsMultiAudioMix = requestedAudioTracks.length >= 2
 
           // Configure video encoding
-          if (useTargetSize && requestedVideoBitrate) {
-            if (encoder === 'nvenc') {
-              command.videoCodec(outputVideoCodec === 'av1' ? 'av1_nvenc' : 'h264_nvenc')
-              command.outputOptions([
-                '-preset',
-                'p3',
-                '-tune',
-                'hq',
-                '-rc',
-                'vbr',
-                '-b:v',
-                `${requestedVideoBitrate}k`,
-                '-maxrate',
-                `${requestedVideoBitrate}k`,
-                '-bufsize',
-                `${requestedVideoBitrate * 2}k`,
-                '-pix_fmt',
-                'yuv420p',
-              ])
-              if (outputVideoCodec === 'av1') {
-                command.outputOptions(['-tag:v', 'av01'])
-              }
-            } else {
-              command.videoCodec('libx264')
-              command.outputOptions([
-                '-b:v',
-                `${requestedVideoBitrate}k`,
-                '-maxrate',
-                `${Math.floor(requestedVideoBitrate * 1.15)}k`,
-                '-bufsize',
-                `${requestedVideoBitrate * 2}k`,
-                '-preset',
-                'veryfast',
-                '-threads',
-                '4',
-                '-pix_fmt',
-                'yuv420p',
-              ])
-            }
-          } else if (needsReencode) {
-            if (encoder === 'nvenc') {
-              command.videoCodec('h264_nvenc')
-              command.outputOptions([
-                '-preset',
-                'p3',
-                '-tune',
-                'hq',
-                '-rc',
-                'constqp',
-                '-qp',
-                '23',
-                '-pix_fmt',
-                'yuv420p',
-              ])
-            } else {
-              command.videoCodec('libx264')
-              command.outputOptions([
-                '-crf',
-                '18',
-                '-preset',
-                'veryfast',
-                '-threads',
-                '4',
-                '-pix_fmt',
-                'yuv420p',
-              ])
-            }
+          if (encoder) {
+            command.videoCodec(encoder.name)
+            command.outputOptions(
+              exportEncoderOptions(encoder, bitrates?.videoKbps ?? null, threads)
+            )
           } else {
             command.videoCodec('copy')
           }
@@ -4685,7 +4359,7 @@ ipcMain.handle(
               '-c:a',
               'aac',
               '-b:a',
-              `${audioBitrate || 128}k`,
+              `${bitrates?.audioKbps || 128}k`,
               '-ac',
               '2',
             ])
@@ -4713,7 +4387,7 @@ ipcMain.handle(
                   '-c:a',
                   'aac',
                   '-b:a',
-                  `${audioBitrate || 128}k`,
+                  `${bitrates?.audioKbps || 128}k`,
                   '-ac',
                   '2',
                 ])
@@ -4730,8 +4404,17 @@ ipcMain.handle(
           command.outputOptions(['-movflags', '+faststart'])
 
           command
+            .on('start', () => {
+              // Games and the rest of the PC come first; an export can take what is left
+              const { pid } = (command as unknown as { ffmpegProc: ChildProcess }).ffmpegProc
+              try {
+                if (pid) setPriority(pid, osConstants.priority.PRIORITY_BELOW_NORMAL)
+              } catch (error) {
+                console.warn('Could not lower the export priority:', error)
+              }
+            })
             .on('progress', progress => {
-              if (mainWindow && progress.percent) {
+              if (mainWindow && progress.percent && !sample) {
                 mainWindow.webContents.send('export:progress', { percent: progress.percent })
               }
             })
@@ -4745,54 +4428,111 @@ ipcMain.handle(
             .save(outputPath)
         })
 
-      try {
-        await runExport(selectedEncoder, videoBitrate)
-      } catch (error) {
-        if (outputVideoCodec === 'av1') {
-          await removePartialOutput()
-          throw new Error(
-            `AV1 export requires an NVIDIA RTX 40-series or newer GPU: ${String(error)}`
-          )
-        }
+      // Neither another decoder nor another encoder helps a full disk
+      const isDiskFull = (error: unknown) => /no space left/i.test(String(error))
 
-        if (!needsReencode || selectedEncoder !== 'nvenc') {
-          throw error
+      // Decoding is most of the CPU work when the GPU encodes, so the GPU decodes too. A graphics
+      // card that cannot read this clip's codec falls back to the CPU for the rest of the export.
+      let gpuDecode = needsReencode
+      const runExport = async (pass: ExportPass): Promise<void> => {
+        if (gpuDecode) {
+          try {
+            return await runFfmpeg(pass, true)
+          } catch (error) {
+            if (isDiskFull(error)) throw error
+            console.warn('Export with GPU decoding failed; decoding on the CPU:', error)
+            await removePartialOutput()
+          }
         }
-
-        console.warn('NVENC export failed; retrying with capped-CPU x264:', error)
-        await removePartialOutput()
-        selectedEncoder = 'x264'
-        await runExport(selectedEncoder, videoBitrate)
+        await runFfmpeg(pass, false)
+        gpuDecode = false
       }
 
-      let outputStats = await stat(outputPath)
-      if (useTargetSize && targetSizeBytes && videoBitrate && outputStats.size > targetSizeBytes) {
-        const correctedBitrate = Math.max(
-          100,
-          Math.floor(videoBitrate * ((targetSizeBytes * 0.94) / outputStats.size))
-        )
-        console.warn(
-          `Export exceeded target (${outputStats.size} > ${targetSizeBytes}); retrying at ${correctedBitrate}kbps`
-        )
-        await removePartialOutput()
-        await runExport(selectedEncoder, correctedBitrate)
-        outputStats = await stat(outputPath)
+      const encodedKbps = async (seconds: number, plan: BitratePlan) =>
+        ((await stat(outputPath)).size * 8) / seconds / 1000 - plan.audioKbps
+
+      // Whether this encoder can compress the clip as hard as planned, judged from three short
+      // pieces of it, so a long export does not have to finish before finding out.
+      const reachesBitrate = async (
+        encoder: ExportEncoder,
+        plan: BitratePlan,
+        shape: ExportShape
+      ): Promise<boolean> => {
+        const length = 4
+        let kbps = 0
+        for (const position of [1 / 6, 1 / 2, 5 / 6]) {
+          const start = trimStart + duration * position - length / 2
+          await runExport({ encoder, bitrates: plan, shape, sample: { start, length } })
+          kbps += (await encodedKbps(length, plan)) / 3
+        }
+        return !isAtFloor(plan.videoKbps, kbps)
       }
 
-      if (targetSizeBytes && outputStats.size > targetSizeBytes) {
-        await removePartialOutput()
+      // Exports with one encoder and returns the picture size used. For a size limit it corrects
+      // the bitrate when the file is slightly over, and steps the picture down only when the
+      // encoder cannot compress the current one hard enough.
+      const exportWith = async (encoder: ExportEncoder | null): Promise<ExportShape> => {
+        if (!encoder || targetSizeBytes === null) {
+          await runExport({ encoder, bitrates: null, shape: requestedShape })
+          return requestedShape
+        }
+
+        for (
+          let shape: ExportShape | null = requestedShape;
+          shape !== null;
+          shape = stepDown(shape)
+        ) {
+          const plan = planBitrate(targetSizeBytes, duration, shape.fps, hasAudio)
+          if (!plan) continue
+          // Software encoders are slow and follow the bitrate closely, so only hardware is sampled
+          if (encoder.vendor !== 'cpu' && duration > 40) {
+            if (!(await reachesBitrate(encoder, plan, shape))) continue
+          }
+
+          for (let attempt = 1; attempt <= 3; attempt += 1) {
+            await runExport({ encoder, bitrates: plan, shape })
+            const { size } = await stat(outputPath)
+            console.log(
+              `${encoder.name} ${shape.height}p${shape.fps} at ${plan.videoKbps}kbps: ${size} of ${targetSizeBytes} bytes`
+            )
+            if (size <= targetSizeBytes) return shape
+            if (isAtFloor(plan.videoKbps, await encodedKbps(duration, plan))) break
+            plan.videoKbps = Math.floor(plan.videoKbps * ((targetSizeBytes * 0.97) / size))
+          }
+        }
+
+        const limit = longestDuration(targetSizeBytes, hasAudio)
         throw new Error(
-          `Unable to keep export under ${targetSizeMB}MB (encoded ${Math.ceil(outputStats.size / 1024 / 1024)}MB)`
+          duration > limit
+            ? `This clip is too long for ${targetSizeMB} MB. Trim it to under ${limit < 60 ? `${limit} seconds` : `${Math.floor(limit / 60)} min ${limit % 60} s`} or choose a larger size.`
+            : `This clip has too much detail for ${targetSizeMB} MB. Trim it or choose a larger size.`
         )
       }
 
-      console.log(
-        `Export complete: ${(outputStats.size / 1024 / 1024).toFixed(2)}MB using ${needsReencode ? `${outputVideoCodec}/${selectedEncoder}` : 'stream copy'}`
-      )
-      return { success: true, filePath: outputPath }
+      for (const [index, encoder] of encoders.entries()) {
+        try {
+          const shape = await exportWith(encoder)
+          console.log(`Export complete using ${encoder?.name ?? 'stream copy'}`)
+          const notices = []
+          if (useTargetSize && encoder && encoder.codec !== exportCodec) {
+            notices.push('Saved as H.264 because this PC could not encode AV1.')
+          }
+          if (shape !== requestedShape) {
+            notices.push(
+              `Saved at ${shape.height}p ${shape.fps} fps to fit ${targetSizeMB} MB. Trim the clip or choose a larger size to keep it sharper.`
+            )
+          }
+          return { success: true, filePath: outputPath, notice: notices.join(' ') || undefined }
+        } catch (error) {
+          await removePartialOutput()
+          if (index === encoders.length - 1 || isDiskFull(error)) throw error
+          console.warn(`${encoder?.name} export failed; trying the next encoder:`, error)
+        }
+      }
+      throw new Error('No export encoder is available')
     } catch (error) {
       console.error('Failed to export clip:', error)
-      throw error
+      return { success: false, error: error instanceof Error ? error.message : String(error) }
     }
   }
 )
@@ -4856,7 +4596,7 @@ ipcMain.handle(
       }
 
       // Step 3: Atomic swap via backup - rename original to .bak, rename temp to original
-      // Suppress chokidar watcher during rename to avoid spurious clips:removed/clips:new
+      // Suppress the clips watcher during rename to avoid spurious clips:removed/clips:new
       const backupPath = clipPath + '.bak'
       // Guard against stale backup from a previous failed trim
       if (existsSync(backupPath)) {
@@ -4995,38 +4735,41 @@ ipcMain.handle('cleanup:stats', async () => {
   }
 })
 
+// Older versions registered this window instead of the recorder, or lost the
+// entry during an upgrade. Never registers a development build or a portable
+// extraction directory.
+async function restoreStartupEntry(): Promise<void> {
+  if (!app.isPackaged || isWinUnpackedBuild || isPortable) return
+  try {
+    const settings = await readNormalizedSettings()
+    if (settings.ui.start_with_windows) {
+      await repairStartWithWindows(getBackendPaths().backendPath)
+    }
+  } catch (error) {
+    console.error('[Startup] Could not restore Windows startup:', error)
+  }
+}
+
 // App lifecycle
 app.whenReady().then(async () => {
   console.log('App is ready, creating window...')
 
-  // Older upgrades could preserve the preference but lose its Windows entry.
-  // Never register a development build or a portable extraction directory.
-  if (app.isPackaged && !isWinUnpackedBuild && !process.env.PORTABLE_EXECUTABLE_FILE) {
-    try {
-      const settings = await readNormalizedSettings()
-      if (settings.ui.start_with_windows) {
-        const runKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
-        const expected = `"${process.execPath}" --startup`
-        if ((await readStartupRegistryValue(runKey, 'ClipVault')) !== expected) {
-          await updateStartupRegistryValue(runKey, 'ClipVault', expected)
-          console.info('[Startup] Restored the installed app startup entry')
-        }
-      }
-    } catch (error) {
-      console.error('[Startup] Could not restore Windows startup:', error)
-    }
+  await repairSettings().catch(error => console.error('[Settings] Repair failed:', error))
+
+  if (isStartupMode) {
+    await startRecorder(getBackendPaths().backendPath)
+    await restoreStartupEntry()
+    app.quit()
+    return
   }
 
   // Register protocol handler FIRST, before creating window
   // This ensures clipvault:// URLs can be loaded immediately when the window opens
   protocol.registerFileProtocol('clipvault', (request, callback) => {
     try {
-      console.log('Protocol handler called:', request.url)
       const url = new URL(request.url)
       const host = url.host // "clip" or "thumb"
       const pathname = url.pathname // "/filename.mp4"
-
-      console.log('Parsed URL:', { host, pathname })
 
       // The URL format is: clipvault://clip/filename.mp4
       // where host = type (clip/thumb), pathname = /filename
@@ -5039,8 +4782,6 @@ app.whenReady().then(async () => {
       const type = host
       const encodedFilename = pathname.substring(1) // Remove leading /
       const filePath = resolveProtocolResourcePath(type, encodedFilename)
-      console.log('Processing file:', { type, encodedFilename, filePath })
-
       if (!filePath) {
         console.error('Rejected protocol request:', { type, encodedFilename })
         callback({ error: -10 }) // net::ACCESS_DENIED
@@ -5062,32 +4803,14 @@ app.whenReady().then(async () => {
     }
   })
 
-  // Keep the Electron tray available for normal launches and Windows startup mode.
-  if (!launchedFromBackendTray) {
-    createTray()
-  } else {
-    console.log('[Main] Skipping Electron tray creation')
-  }
+  void ensureRecorder()
+  watchRecorderStatus(status => mainWindow?.webContents.send('recorder:status', status))
+  await createWindow().catch(err => {
+    console.error('Failed to create window:', err)
+  })
 
-  // Create the main window (skip in startup mode)
-  if (isStartupMode) {
-    console.log('[Main] Startup mode: Skipping UI window, running in background')
-  } else {
-    await createWindow().catch(err => {
-      console.error('Failed to create window:', err)
-    })
-  }
-
-  // If the backend tray launched us, give it a moment to exit before we start the background service.
-  const backendStartDelayMs = launchedFromBackendTray ? 1500 : 0
-  if (backendStartDelayMs > 0) {
-    backendStatus = 'starting'
-    updateTrayVisibility()
-    console.log(`Delaying backend startup by ${backendStartDelayMs}ms for tray handoff`)
-  }
-  setTimeout(() => {
-    requestBackendStartIfNeeded()
-  }, backendStartDelayMs)
+  // Reads the registry through reg.exe, so it must not hold up the window.
+  void restoreStartupEntry()
 
   try {
     await ensureClipsDirectory()
@@ -5107,6 +4830,13 @@ app.whenReady().then(async () => {
       if (result.errors.length > 0) {
         console.warn('[Main] Cleanup errors:', result.errors)
       }
+
+      const clipsPath = getClipsPath()
+      const clipNames = new Set(await readdir(clipsPath))
+      await videoMetadataCache.load()
+      videoMetadataCache.prune(
+        path => dirname(path) === resolve(clipsPath) && !clipNames.has(basename(path))
+      )
 
       // Pre-generate thumbnails in background
       preGenerateThumbnails()
@@ -5164,28 +4894,6 @@ app.whenReady().then(async () => {
     }
   }, 5000) // Wait 5 seconds after startup to let backend initialize
 
-  // Verify backend started after a short delay
-  setTimeout(() => {
-    try {
-      const { backendLogPath } = getBackendPaths()
-      const checkOutput = execSync('tasklist /NH /FO CSV /FI "IMAGENAME eq ClipVault.exe"', {
-        encoding: 'utf-8',
-        stdio: ['pipe', 'pipe', 'ignore'],
-      })
-      const isRunning = checkOutput.includes('ClipVault.exe')
-      console.log('Backend verification after spawn:', isRunning ? 'running' : 'not running')
-
-      // Check if log file was created
-      if (existsSync(backendLogPath)) {
-        console.log('Backend log file exists:', backendLogPath)
-      } else {
-        console.warn('Backend log file not found - spawn may have failed silently')
-      }
-    } catch (e) {
-      console.log('Could not verify backend status:', e)
-    }
-  }, 2000)
-
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
       createWindow()
@@ -5194,13 +4902,8 @@ app.whenReady().then(async () => {
 })
 
 app.on('window-all-closed', () => {
-  // Don't quit on macOS when all windows are closed
-  if (process.platform !== 'darwin') {
-    // Only quit if there's no tray
-    if (!tray) {
-      app.quit()
-    }
-  }
+  // The portable version waits for its recorder with no window; see exitWhenIdle().
+  if (!isPortable || !isRecorderRunning()) app.quit()
 })
 
 // Handle app quit
@@ -5209,12 +4912,4 @@ app.on('before-quit', _event => {
   isQuitting = true
   saveWindowStateImmediate()
   stopClipsWatcher()
-  if (shouldDestroyTrayOnQuit) {
-    destroyTray()
-  }
-})
-
-// Set app as quitting when user chooses Exit from tray
-app.on('will-quit', () => {
-  isQuitting = true
 })

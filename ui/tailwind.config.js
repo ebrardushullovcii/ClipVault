@@ -21,9 +21,12 @@ export default {
         },
         text: {
           primary: '#ffffff',
-          secondary: '#a0a0a0',
-          muted: '#6a6a6a',
+          secondary: '#b0b0b0',
+          muted: '#8c8c8c',
         },
+        success: '#34d399',
+        warning: '#fbbf24',
+        error: '#f87171',
         border: '#333333',
       },
       fontFamily: {

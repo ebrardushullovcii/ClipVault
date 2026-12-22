@@ -76,8 +76,13 @@ function mount(firstUrl = 'desktop', secondUrl = 'mic') {
       }
     },
   })
-  const hook = exports.useStreamingAudio({ current: video }, firstUrl, secondUrl, 0.7, 0.4, () =>
-    errors.push('error')
+  const hook = exports.useStreamingAudio(
+    { current: video },
+    [
+      { id: 1, url: firstUrl, gain: 0.7 },
+      { id: 2, url: secondUrl, gain: 0.4 },
+    ],
+    () => errors.push('error')
   )
   const cleanup = effects.map(effect => effect()).filter(Boolean)
   return {

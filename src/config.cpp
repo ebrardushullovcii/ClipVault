@@ -1,14 +1,15 @@
 #include "config.h"
 #include "logger.h"
 #include "json.hpp"
+#include "paths.h"
 
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <algorithm>
 
-#ifdef _WIN32
+#include <windows.h>
 #include <shlobj.h>
-#endif
 
 namespace clipvault {
 
@@ -46,19 +47,25 @@ std::vector<PerAppTrackConfig> default_per_app_tracks()
     };
 }
 
+static std::string known_folder(const KNOWNFOLDERID& id)
+{
+    PWSTR folder = nullptr;
+    std::string path;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &folder)) && folder) path = paths::to_utf8(folder);
+    CoTaskMemFree(folder);
+    return path;
+}
+
 std::string default_clips_path()
 {
-#ifdef _WIN32
-    char path[MAX_PATH];
-    if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_MYVIDEO, nullptr, 0, path))) {
-        return std::string(path) + "\\ClipVault";
+    std::string videos = known_folder(FOLDERID_Videos);
+    // OneDrive can take over the Videos folder, and would upload every clip.
+    // The window makes the same choice in main.ts.
+    for (const wchar_t* name : {L"OneDrive", L"OneDriveConsumer", L"OneDriveCommercial"}) {
+        const wchar_t* synced = _wgetenv(name);
+        if (synced && *synced && _wcsnicmp(paths::to_wide(videos).c_str(), synced, wcslen(synced)) == 0) videos.clear();
     }
-    // Fallback: public Videos folder
-    if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_COMMON_VIDEO, nullptr, 0, path))) {
-        return std::string(path) + "\\ClipVault";
-    }
-#endif
-    return "C:\\Videos\\ClipVault";
+    return (videos.empty() ? known_folder(FOLDERID_Profile) : videos) + "\\ClipVault";
 }
 
 std::string escape_json_string(const std::string& input)
@@ -117,7 +124,7 @@ bool ConfigManager::load(const std::string& filepath)
 {
     LOG_INFO("Loading config from: " + filepath);
 
-    std::ifstream file(filepath);
+    std::ifstream file(std::filesystem::path(paths::to_wide(filepath)));
     if (!file.is_open()) {
         LOG_WARNING("Config file not found, using defaults: " + filepath);
         if (config_.output_path.empty()) {
@@ -162,6 +169,7 @@ bool ConfigManager::load(const std::string& filepath)
         config_.video.fps = get_int(video, "fps", config_.video.fps);
         config_.video.quality = get_int(video, "quality", config_.video.quality);
         config_.video.monitor = get_int(video, "monitor", config_.video.monitor);
+        config_.video.monitor_id = get_string(video, "monitor_id");
         std::string encoder = get_string(video, "encoder");
         if (!encoder.empty()) config_.video.encoder = encoder;
         config_.video.codec = get_string(video, "codec") == "av1" ? "av1" : "h264";
@@ -171,6 +179,7 @@ bool ConfigManager::load(const std::string& filepath)
         std::string capture_method = get_string(video, "capture_method");
         if (!capture_method.empty()) config_.video.capture_method = capture_method;
         config_.video.capture_cursor = get_bool(video, "capture_cursor", config_.video.capture_cursor);
+        config_.video.pause_when_away = get_bool(video, "pause_when_away", config_.video.pause_when_away);
     } else {
         config_.video.capture_target = "monitor";
         config_.video.capture_window.clear();
@@ -329,7 +338,9 @@ bool ConfigManager::save(const std::string& filepath)
             {"capture_target", config_.video.capture_target},
             {"capture_window", config_.video.capture_window},
             {"capture_cursor", config_.video.capture_cursor},
-            {"monitor", config_.video.monitor}
+            {"monitor", config_.video.monitor},
+            {"monitor_id", config_.video.monitor_id},
+            {"pause_when_away", config_.video.pause_when_away}
         }},
         {"audio", {
             {"sample_rate", config_.audio.sample_rate},
@@ -356,7 +367,7 @@ bool ConfigManager::save(const std::string& filepath)
         }}
     };
 
-    std::ofstream file(filepath);
+    std::ofstream file(std::filesystem::path(paths::to_wide(filepath)));
     if (!file.is_open()) {
         LOG_ERROR("Failed to open config file for writing: " + filepath);
         return false;

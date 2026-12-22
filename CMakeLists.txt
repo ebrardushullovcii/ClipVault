@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ClipVault VERSION 0.1.0 LANGUAGES CXX)
+project(ClipVault VERSION 0.1.0 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -21,16 +21,25 @@ set(SOURCES
     src/config.cpp
     src/tray.cpp
     src/hotkey.cpp
+    src/paths.cpp
+    src/away.cpp
+    src/crash_recovery.cpp
     src/obs_core.cpp
+    src/obs_tuning.cpp
     src/capture.cpp
+    src/capture_control.cpp
     src/capture_windows.cpp
+    src/clip_thumbnail.cpp
+    src/window_capture.cpp
     src/encoder.cpp
+    src/encoder_select.cpp
     src/replay.cpp
     src/audio_devices.cpp
     src/wasapi_loopback.cpp
     src/game_catalog.cpp
     src/app_audio.cpp
     src/game_detector.cpp
+    src/clipvault.rc
 )
 
 # Create executable as Windows GUI app (no console window)
@@ -56,12 +65,15 @@ target_link_libraries(ClipVault PRIVATE
     shell32
     user32
     dwmapi
-    gdiplus
+    d3d11
+    dxgi
     psapi
+    runtimeobject
     winmm
     ole32
     uuid
     version
+    wtsapi32
 )
 
 # Static linking to avoid C++ runtime mismatch
@@ -69,6 +81,7 @@ set(CMAKE_EXE_LINKER_FLAGS "-static-libgcc -static-libstdc++")
 
 # Windows defines
 target_compile_definitions(ClipVault PRIVATE
+    _WIN32_WINNT=0x0A00
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _CRT_SECURE_NO_WARNINGS

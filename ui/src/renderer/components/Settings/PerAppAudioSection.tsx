@@ -216,7 +216,7 @@ const Toggle: React.FC<{
       aria-label={label}
       className="peer sr-only"
     />
-    <span className="relative h-5 w-9 rounded-full bg-background-primary ring-1 ring-inset ring-border transition-colors after:absolute after:left-[3px] after:top-[3px] after:h-3.5 after:w-3.5 after:rounded-full after:bg-white after:shadow-sm after:transition-all peer-checked:bg-accent-primary peer-checked:ring-accent-primary peer-checked:after:left-[19px] peer-focus-visible:ring-2 peer-focus-visible:ring-accent-primary/50 peer-disabled:opacity-50" />
+    <span className="relative h-5 w-9 rounded-full bg-accent-disabled transition-colors after:absolute after:left-[3px] after:top-[3px] after:h-3.5 after:w-3.5 after:rounded-full after:bg-white after:shadow-sm after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[19px] peer-focus-visible:ring-2 peer-focus-visible:ring-accent-primary/50 peer-disabled:opacity-50" />
   </label>
 )
 
@@ -1145,7 +1145,7 @@ export const PerAppAudioSection: React.FC<PerAppAudioSectionProps> = ({
       {/* App Routing Modal */}
       {pickerOpen && (
         <div
-          className="fixed inset-0 z-50 flex animate-fade-in items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 !mt-0 flex animate-fade-in items-center justify-center bg-black/70 p-4"
           onClick={() => setPickerOpen(false)}
         >
           <div
@@ -1325,7 +1325,7 @@ export const PerAppAudioSection: React.FC<PerAppAudioSectionProps> = ({
               ) : (
                 pickerSections.map(section => (
                   <div key={section.source}>
-                    <div className="sticky top-0 z-10 flex items-center justify-between bg-background-secondary/95 px-2.5 pb-1.5 pt-4 backdrop-blur">
+                    <div className="sticky top-0 z-10 flex items-center justify-between bg-background-secondary px-2.5 pb-1.5 pt-4">
                       <span className="text-[11px] font-semibold uppercase tracking-wider text-text-muted">
                         {SECTION_LABELS[section.source]}
                       </span>

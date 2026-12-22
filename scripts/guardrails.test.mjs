@@ -22,7 +22,7 @@ test('root package.json, ui/package.json, and CHANGELOG.md versions stay aligned
 test('C++ backend files in src/ use snake_case naming', () => {
   const files = readdirSync(join(root, 'src'))
   for (const name of files) {
-    assert.match(name, /^[a-z0-9_]+\.(cpp|h|hpp)$/, `Unexpected C++ filename in src/: ${name}`)
+    assert.match(name, /^[a-z0-9_]+\.(cpp|h|hpp|rc|manifest)$/, `Unexpected C++ filename in src/: ${name}`)
   }
 })
 
@@ -74,13 +74,15 @@ test('OBS initialization preserves D3D11 graphics_module, %module% plugin data p
 
 test('save hotkey uses WH_KEYBOARD_LL rather than RegisterHotKey', () => {
   const hotkey = read('src/hotkey.cpp')
-  assert.match(hotkey, /SetWindowsHookEx\s*\(\s*WH_KEYBOARD_LL/, 'Hotkey must use WH_KEYBOARD_LL')
+  assert.match(hotkey, /SetWindowsHookExW?\s*\(\s*WH_KEYBOARD_LL/, 'Hotkey must use WH_KEYBOARD_LL')
   assert.doesNotMatch(hotkey, /\bRegisterHotKey\s*\(/, 'Do not replace WH_KEYBOARD_LL with RegisterHotKey')
 })
 
 test('replay saving uses proc_handler_call("save") and handles the "saved" callback', () => {
   const replay = read('src/replay.cpp')
-  assert.match(replay, /proc_handler_call\s*\([^)]*"save"/, 'Replay save must invoke proc_handler_call(..., "save", ...)')
+  const obsCore = read('src/obs_core.cpp')
+  assert.match(obsCore, /bool replay_save[\s\S]{0,200}proc_handler_call\([^;]*"save"/, 'Replay save must invoke proc_handler_call(..., "save", ...)')
+  assert.match(replay, /obs_api::replay_save\(/, 'Saving a clip must go through obs_api::replay_save')
   assert.match(replay, /signal_handler_connect\s*\([^)]*"saved"/, 'Replay must handle the "saved" signal callback')
 })
 

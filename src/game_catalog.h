@@ -62,6 +62,11 @@ public:
         bool is_fullscreen = false,
         bool has_active_audio = false) const;
 
+    // True for programs that only count as a game while fullscreen and playing sound.
+    bool is_game_when_fullscreen_with_sound(
+        const std::string& exe_name,
+        const std::string& full_path) const;
+
     // Apps detected as installed on this PC (curated matches + clean Windows Registry/Store discoveries).
     std::vector<CuratedAppInfo> detect_installed_curated_apps(
         const std::unordered_set<std::string>& running_exes_lower = {}) const;

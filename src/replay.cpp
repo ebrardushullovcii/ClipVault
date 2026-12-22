@@ -1,15 +1,17 @@
 #include "replay.h"
 #include "app_audio.h"
+#include "crash_recovery.h"
 #include "logger.h"
 #include "config.h"
 #include "encoder.h"
 #include "capture.h"
 #include "json.hpp"
-#include <iostream>
 #include "game_detector.h"
+#include "paths.h"
 
 #include <windows.h>
 #include <psapi.h>
+#include <algorithm>
 #include <chrono>
 #include <iomanip>
 #include <sstream>
@@ -17,6 +19,42 @@
 #include <fstream>
 
 namespace clipvault {
+
+namespace {
+
+constexpr uint64_t kStatsIntervalMs = 60000;
+constexpr uint64_t kEncoderCheckMs = 2000;
+constexpr int kEncoderChecksWithoutFrames = 5;
+// An encoder can start fine and then fail over and over.
+constexpr uint64_t kQuickFailureMs = 30000;
+constexpr int kQuickFailuresPerEncoder = 2;
+// A save starts within a moment and OBS stays silent when it fails.
+constexpr uint64_t kSaveStallMs = 5000;
+// When a pause begins and ends within one audio packet (21 ms), OBS misses its
+// end and that audio track stays silent for good, which stalls the whole buffer.
+constexpr uint64_t kShortestPauseMs = 100;
+constexpr auto kStopTimeout = std::chrono::seconds(3);
+
+// Enough for a long clip in high quality.
+bool has_room(const std::string& folder)
+{
+    ULARGE_INTEGER available{};
+    return !GetDiskFreeSpaceExW(paths::to_wide(folder).c_str(), &available, nullptr, nullptr) ||
+        available.QuadPart >= 1024ULL * 1024 * 1024;
+}
+
+bool is_usable_folder(const std::string& folder)
+{
+    if (!paths::ensure_directory(folder)) return false;
+    const std::wstring probe = paths::to_wide(folder + "\\.clipvault-write-test");
+    const HANDLE file = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(file);
+    return true;
+}
+
+} // namespace
 
 static bool apply_clip_tag_and_metadata(
     const std::string& original_path,
@@ -31,23 +69,25 @@ static bool apply_clip_tag_and_metadata(
     }
 
     try {
-        std::filesystem::path fspath(original_path);
+        std::filesystem::path fspath = paths::to_wide(original_path);
         std::filesystem::path final_path = fspath;
 
         if (!current_game.empty()) {
             std::string sanitized_game = GameDetector::sanitize_for_filename(current_game);
             std::filesystem::path new_path = fspath.parent_path() /
-                (fspath.stem().string() + "_" + sanitized_game + fspath.extension().string());
+                (fspath.stem().wstring() + L"_" + paths::to_wide(sanitized_game) + fspath.extension().wstring());
 
-            std::filesystem::rename(fspath, new_path);
-            final_path = new_path;
+            // Antivirus can hold a new file for a moment. The name is cosmetic; the tag below is not.
+            std::error_code error;
+            std::filesystem::rename(fspath, new_path, error);
+            if (error) LOG_WARNING("[GAME_TAG] Could not rename the clip: " + error.message());
+            else final_path = new_path;
         }
-        out_final_path = final_path.string();
+        out_final_path = paths::to_utf8(final_path.wstring());
 
-        std::string metadata_dir = output_dir + "\\clips-metadata";
+        const std::filesystem::path metadata_dir = paths::to_wide(output_dir + "\\clips-metadata");
         std::filesystem::create_directories(metadata_dir);
-        std::filesystem::path metadata_path = std::filesystem::path(metadata_dir) /
-            (final_path.stem().string() + ".json");
+        const std::filesystem::path metadata_path = metadata_dir / (final_path.stem().wstring() + L".json");
 
         auto now_utc = std::chrono::system_clock::now();
         auto time_utc = std::chrono::system_clock::to_time_t(now_utc);
@@ -109,7 +149,7 @@ static bool apply_clip_tag_and_metadata(
             metadata_file.close();
             return true;
         }
-        LOG_WARNING("[GAME_TAG] Failed to open metadata file for writing: " + metadata_path.string());
+        LOG_WARNING("[GAME_TAG] Failed to open metadata file for writing: " + paths::to_utf8(metadata_path.wstring()));
         return false;
     } catch (const std::exception& e) {
         LOG_WARNING("[GAME_TAG] Failed to apply clip tag and metadata: " + std::string(e.what()));
@@ -314,10 +354,17 @@ void ReplayManager::shutdown()
         LifecycleState state = LifecycleState::Inactive;
         {
             std::unique_lock<std::mutex> lock(lifecycle_mutex_);
-            lifecycle_cv_.wait(lock, [this]() {
+            const auto settled = [this]() {
                 return lifecycle_state_ != LifecycleState::Starting &&
                        lifecycle_state_ != LifecycleState::Stopping;
-            });
+            };
+            if (!lifecycle_cv_.wait_for(lock, kStopTimeout, settled)) {
+                LOG_WARNING("[REPLAY] The buffer did not stop in time; ending it now");
+                lock.unlock();
+                obs_api::output_force_stop(replay_output_);
+                lock.lock();
+                if (!lifecycle_cv_.wait_for(lock, kStopTimeout, settled)) break;
+            }
             state = lifecycle_state_;
         }
 
@@ -327,12 +374,6 @@ void ReplayManager::shutdown()
 
         LOG_INFO("[REPLAY] Stopping active buffer...");
         stop();
-    }
-
-    // Ensure render thread is stopped (safety check)
-    if (render_thread_running_.load()) {
-        LOG_WARNING("[REPLAY] Render thread still running, stopping...");
-        stop_render_thread();
     }
 
     clear_save_pending("shutdown");
@@ -383,28 +424,9 @@ bool ReplayManager::start()
     LOG_INFO("[REPLAY] STARTING REPLAY BUFFER");
     LOG_INFO("[REPLAY] ==========================================");
 
-    // Create output directory if it doesn't exist
-    std::string output_path = ConfigManager::instance().output_path();
+    const std::string output_path = ConfigManager::instance().output_path();
     LOG_INFO("[REPLAY] Output directory: " + output_path);
-    
-    // Ensure directory exists with full path creation
-    std::string::size_type pos = 0;
-    while ((pos = output_path.find('\\', pos + 1)) != std::string::npos) {
-        std::string subdir = output_path.substr(0, pos);
-        if (!subdir.empty()) {
-            CreateDirectoryA(subdir.c_str(), nullptr);
-        }
-    }
-    // Create the final directory
-    BOOL dir_created = CreateDirectoryA(output_path.c_str(), nullptr);
-    DWORD dir_error = GetLastError();
-    if (dir_created) {
-        LOG_INFO("[REPLAY] Output directory created");
-    } else if (dir_error == ERROR_ALREADY_EXISTS) {
-        LOG_INFO("[REPLAY] Output directory already exists");
-    } else {
-        LOG_WARNING("[REPLAY] Failed to create directory (error: " + std::to_string(dir_error) + ")");
-    }
+    if (!paths::ensure_directory(output_path)) LOG_WARNING("[REPLAY] Clips folder is not available right now");
 
     // Log with forward slashes (what OBS uses)
     std::string output_path_fwd = output_path;
@@ -417,79 +439,43 @@ bool ReplayManager::start()
     obs_api::debug_log_output_state(replay_output_, "Before Start");
 
     capture_paused_ = false; // OBS clears its pause state when stopping output.
+    auto& encoder = EncoderManager::instance();
+    if (quick_failures_ >= kQuickFailuresPerEncoder) {
+        quick_failures_ = 0;
+        // OBS ignores a new encoder while it still winds down the old one.
+        for (int i = 0; i < 50 && obs_api::output_active(replay_output_); ++i) Sleep(20);
+        if (encoder.try_next_encoder()) obs_api::output_set_video_encoder(replay_output_, encoder.get_video_encoder());
+    }
     LOG_INFO("[REPLAY] Calling obs_output_start()...");
     if (!obs_api::output_start(replay_output_)) {
         LOG_WARNING("[REPLAY] Initial start failed, attempting encoder fallback...");
 
-        // Try other NVENC encoders first before falling back to x264
-        auto& encoder = EncoderManager::instance();
-        bool nvenc_success = false;
+        bool started = false;
+        while (!started && encoder.try_next_encoder()) {
+            obs_api::output_set_video_encoder(replay_output_, encoder.get_video_encoder());
+            LOG_INFO("[REPLAY] Retrying start with " + encoder.encoder_name() + "...");
+            started = obs_api::output_start(replay_output_);
+        }
 
-        if (encoder.is_using_nvenc()) {
-            LOG_INFO("[REPLAY] Current encoder is NVENC, trying other NVENC variants first...");
-            while (encoder.try_next_nvenc_encoder()) {
-                LOG_INFO("[REPLAY] Reconnecting new NVENC encoder...");
-                obs_api::output_set_video_encoder(replay_output_, encoder.get_video_encoder());
-
-                LOG_INFO("[REPLAY] Retrying start with " + encoder.encoder_name() + "...");
-                if (obs_api::output_start(replay_output_)) {
-                    set_lifecycle_state(LifecycleState::Active);
-                    start_render_thread();
-                    LOG_INFO("[REPLAY] ==========================================");
-                    LOG_INFO("[REPLAY] STARTED WITH " + encoder.encoder_name() + " (NVENC)");
-                    LOG_INFO("[REPLAY] Status: RECORDING TO MEMORY");
-                    LOG_INFO("[REPLAY] ==========================================");
-                    nvenc_success = true;
-                    break;
-                } else {
-                    LOG_WARNING("[REPLAY] " + encoder.encoder_name() + " also failed, trying next...");
-                }
+        if (!started) {
+            const char* obs_error = obs_api::output_get_last_error(replay_output_);
+            last_error_ = "Failed to start replay buffer";
+            if (obs_error) {
+                last_error_ += std::string(": ") + obs_error;
             }
-        }
+            LOG_ERROR("[REPLAY] CRITICAL: " + last_error_);
+            LOG_ERROR("[REPLAY] Output path: " + output_path_fwd);
 
-        // If all NVENC encoders failed, fall back to x264
-        if (!nvenc_success) {
-            LOG_INFO("[REPLAY] All NVENC variants failed, falling back to x264...");
-            if (encoder.fallback_to_x264()) {
-                LOG_INFO("[REPLAY] Reconnecting x264 encoder...");
-                obs_api::output_set_video_encoder(replay_output_, encoder.get_video_encoder());
-
-                LOG_INFO("[REPLAY] Retrying start with x264...");
-                if (obs_api::output_start(replay_output_)) {
-                    set_lifecycle_state(LifecycleState::Active);
-                    
-                    // Start the render thread (CRITICAL for video frame production)
-                    start_render_thread();
-                    
-                    LOG_INFO("[REPLAY] ==========================================");
-                    LOG_INFO("[REPLAY] STARTED WITH X264 FALLBACK");
-                    LOG_INFO("[REPLAY] Status: RECORDING TO MEMORY");
-                    LOG_INFO("[REPLAY] ==========================================");
-                    return true;
-                }
-            }
-        } else {
-            return true;
+            obs_api::debug_log_output_state(replay_output_, "After Start Failed");
+            set_lifecycle_state(LifecycleState::Inactive);
+            return false;
         }
-
-        // Still failed
-        const char* obs_error = obs_api::output_get_last_error(replay_output_);
-        last_error_ = "Failed to start replay buffer";
-        if (obs_error) {
-            last_error_ += std::string(": ") + obs_error;
-        }
-        LOG_ERROR("[REPLAY] CRITICAL: " + last_error_);
-        LOG_ERROR("[REPLAY] Output path: " + output_path_fwd);
-        
-        obs_api::debug_log_output_state(replay_output_, "After Start Failed");
-        set_lifecycle_state(LifecycleState::Inactive);
-        return false;
     }
 
+    started_at_ = GetTickCount64();
     set_lifecycle_state(LifecycleState::Active);
 
-    // Start the render thread (CRITICAL for video frame production)
-    start_render_thread();
+    restart_performance_log();
 
     LOG_INFO("[REPLAY] ==========================================");
     LOG_INFO("[REPLAY] STARTED SUCCESSFULLY");
@@ -512,78 +498,78 @@ void ReplayManager::stop()
     }
 
     LOG_INFO("[REPLAY] Stopping replay buffer...");
-    
-    // Stop the render thread first (CRITICAL: must stop before output)
-    stop_render_thread();
-    
+    // OBS finishes stopping with the next packet, and a paused encoder sends none.
+    if (capture_paused_) {
+        const uint64_t paused_for = GetTickCount64() - paused_at_;
+        if (paused_for < kShortestPauseMs) Sleep(static_cast<DWORD>(kShortestPauseMs - paused_for));
+        obs_api::output_pause(replay_output_, false);
+        capture_paused_ = false;
+    }
     obs_api::output_stop(replay_output_);
     LOG_INFO("[REPLAY] Stop requested; waiting for callback...");
+}
+
+void ReplayManager::discard()
+{
+    {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        if (lifecycle_state_ != LifecycleState::Active) return;
+        lifecycle_state_ = LifecycleState::Stopping;
+    }
+    obs_api::output_force_stop(replay_output_);
 }
 
 bool ReplayManager::set_capture_paused(bool paused)
 {
     if (paused == capture_paused_) return true;
     if (paused && is_save_pending()) return false; // Finish an already requested save first.
+    if (!paused && GetTickCount64() - paused_at_ < kShortestPauseMs) return false;
     if (!obs_api::output_pause(replay_output_, paused)) {
         LOG_WARNING("Could not change capture pause state");
         return false;
     }
     capture_paused_ = paused;
-    LOG_INFO(paused ? "Replay paused: selected window unavailable" : "Replay resumed: selected window available");
+    if (paused) paused_at_ = GetTickCount64();
+    LOG_INFO(paused ? "Replay paused" : "Replay resumed");
     return true;
 }
 
 bool ReplayManager::save_clip()
 {
-    if (capture_paused_ || !CaptureManager::instance().has_video()) {
-        last_error_ = ConfigManager::instance().video().capture_target == "game"
+    const auto& config = ConfigManager::instance();
+    if (!is_active() || capture_paused_ || !CaptureManager::instance().has_video()) {
+        last_error_ = config.video().capture_target == "game"
             ? "Open or restore a supported game and wait for capture to start before saving a clip"
-            : "Restore the selected capture window or display before saving a clip";
-        LOG_WARNING(last_error_);
-        std::cout << "[CAPTURE_SAVE_FAILED]" << last_error_ << std::endl;
+            : "Nothing is being recorded right now. Restore the selected window or display first";
+        LOG_WARNING("[REPLAY] " + last_error_);
         return false;
     }
-    LOG_INFO("[REPLAY] ==========================================");
-    LOG_INFO("[REPLAY] SAVE CLIP REQUESTED");
-    LOG_INFO("[REPLAY] ==========================================");
-
-    // Check if active
-    LOG_INFO("[REPLAY] Checking status...");
-    if (!is_active()) {
-        last_error_ = "Replay buffer not active";
-        LOG_ERROR("[REPLAY] " + last_error_);
-        LOG_ERROR("[REPLAY] Cannot save - buffer is not recording!");
-        return false;
-    }
-    LOG_INFO("[REPLAY] Status: Active = YES");
 
     // Atomically claim the right to start a save.
     bool expected_save_pending = false;
     if (!save_pending_.compare_exchange_strong(expected_save_pending, true)) {
-        last_error_ = "Save already in progress";
+        last_error_ = "The previous clip is still being saved";
         LOG_WARNING("[REPLAY] " + last_error_);
         return false;
     }
-    LOG_INFO("[REPLAY] Status: Save pending = NO (proceeding)");
 
-    // Get current settings for logging
-    const auto& config = ConfigManager::instance();
-    const auto& video = config.video();
-    const auto& audio = config.audio();
-    
-    LOG_INFO("[REPLAY] Configuration Details:");
-    LOG_INFO("  Buffer Duration: " + std::to_string(config.buffer_seconds()) + " seconds");
-    LOG_INFO("  Output Path: " + config.output_path());
-    LOG_INFO("  Video Settings:");
-    LOG_INFO("    Resolution: " + std::to_string(video.width) + "x" + std::to_string(video.height));
-    LOG_INFO("    FPS: " + std::to_string(video.fps));
-    LOG_INFO("    Quality (CQP): " + std::to_string(video.quality));
-    LOG_INFO("  Audio Settings:");
-    LOG_INFO("    Sample Rate: " + std::to_string(audio.sample_rate) + " Hz");
-    LOG_INFO("    Bitrate: " + std::to_string(audio.bitrate) + " kbps");
-    LOG_INFO("    Desktop Audio: " + std::string(audio.system_audio_enabled ? "enabled" : "disabled"));
-    LOG_INFO("    Microphone: " + std::string(audio.microphone_enabled ? "enabled" : "disabled"));
-    
+    // Keep the moment even if the clips folder is on a drive that is gone or full.
+    std::string folder = config.output_path();
+    const bool usable = is_usable_folder(folder);
+    if (!usable || !has_room(folder)) {
+        LOG_WARNING("[REPLAY] Clips folder is " + std::string(usable ? "almost full: " : "not available: ") + folder);
+        const std::string other = default_clips_path();
+        if (is_usable_folder(other) && (!usable || has_room(other))) {
+            folder = other;
+        } else if (!usable) {
+            clear_save_pending("no usable folder");
+            last_error_ = "The clips folder is not available: " + config.output_path();
+            return false;
+        }
+    }
+    std::replace(folder.begin(), folder.end(), '\\', '/');
+    obs_api::replay_set_directory(replay_output_, folder);
+
     // Snapshot per-app track activity right at save trigger time so the activity window
     // reflects the clip buffer rather than whatever happens while OBS finishes writing.
     {
@@ -595,415 +581,111 @@ bool ReplayManager::save_clip()
         pending_audio_tracks_ = std::move(track_snapshot);
     }
 
-    FILETIME save_start_ft;
-    GetSystemTimeAsFileTime(&save_start_ft);
-    ULARGE_INTEGER save_start_uli;
-    save_start_uli.LowPart = save_start_ft.dwLowDateTime;
-    save_start_uli.HighPart = save_start_ft.dwHighDateTime;
-    save_start_time_.store(save_start_uli.QuadPart);
-    save_start_tick_.store(GetTickCount64());
-    LOG_INFO("[REPLAY] Save pending flag set to TRUE");
-    LOG_INFO("[PERF] Save operation started at FILETIME: " + std::to_string(save_start_time_.load()) + ", tick: " + std::to_string(save_start_tick_.load()));
-
-    // Use procedure handler to trigger save (NOT output_signal!)
-    LOG_INFO("[REPLAY] Getting procedure handler from replay buffer...");
-    proc_handler_t* ph = obs_api::output_get_proc_handler(replay_output_);
-    if (!ph) {
-        LOG_ERROR("[REPLAY] CRITICAL: Failed to get procedure handler!");
-        clear_save_pending("missing procedure handler");
-        last_error_ = "Failed to get procedure handler";
+    save_start_tick_ = GetTickCount64();
+    save_stalled_since_ = 0;
+    if (!obs_api::replay_save(replay_output_)) {
+        clear_save_pending("save request failed");
+        last_error_ = "OBS did not accept the save request";
+        LOG_ERROR("[REPLAY] " + last_error_);
         return false;
     }
-    LOG_INFO("[REPLAY] Procedure handler obtained successfully");
-    
-    // For replay buffer save, we can pass nullptr for calldata
-    LOG_INFO("[REPLAY] Calling 'save' procedure...");
-    bool result = obs_api::proc_handler_call(ph, "save", nullptr);
-    LOG_INFO("[REPLAY] Procedure call returned: " + std::string(result ? "SUCCESS" : "FAILED"));
-    
-    if (!result) {
-        LOG_ERROR("[REPLAY] Save procedure call failed!");
-        clear_save_pending("save procedure call failed");
-        last_error_ = "Save procedure call failed";
-        return false;
-    }
-    
-    LOG_INFO("[REPLAY] Save procedure called successfully!");
-    if (save_accepted_callback_) {
-        save_accepted_callback_();
-        LOG_INFO("[PERF] Save acknowledged in " +
-            std::to_string(GetTickCount64() - save_start_tick_.load()) + " ms");
-    }
-    LOG_INFO("[REPLAY] Waiting for 'saved' callback...");
-    LOG_INFO("[REPLAY] ==========================================");
-
+    if (save_accepted_callback_) save_accepted_callback_();
+    LOG_INFO("[REPLAY] Save started");
     return true;
 }
 
-bool ReplayManager::switch_hybrid_capture(const CaptureWindow& window)
+void ReplayManager::maintain()
 {
-    if (save_pending_.load() || !set_capture_paused(true)) return false;
-    // The encoder and audio sources stay alive. Only suspend our diagnostic
-    // reader while releasing sources; OBS owns its rendering references.
-    stop_render_thread();
-    // OBS schedules its pause boundary two video frames ahead. Keep the old
-    // source alive until that boundary has passed, or those frames turn black.
-    const unsigned int fps = std::max(1, ConfigManager::instance().video().fps);
-    std::this_thread::sleep_for(std::chrono::milliseconds((3000 + fps - 1) / fps));
-    auto& capture = CaptureManager::instance();
-    bool selected = capture.set_game_window(window);
-    if (selected && window.handle) selected = capture.wait_for_video(3000);
-    if (!selected && window.handle) {
-        LOG_WARNING("[AUTO_GAME] Game has no video; returning to monitor capture");
-        capture.set_game_window({});
+    const uint64_t now = GetTickCount64();
+    if (is_active() && now >= next_stats_) {
+        next_stats_ = now + kStatsIntervalMs;
+        log_performance_stats();
     }
-    if (is_active()) {
-        start_render_thread();
-        set_capture_paused(!capture.has_video());
-    }
-    return selected;
-}
 
-void ReplayManager::log_pipeline_stats()
-{
-    if (!replay_output_ || !is_active()) {
+    // A graphics driver can get stuck without reporting any error.
+    if (now >= next_encoder_check_) {
+        next_encoder_check_ = now + kEncoderCheckMs;
+        const uint32_t frames = obs_api::encoder_get_encoded_frames(EncoderManager::instance().get_video_encoder());
+        const bool stuck = is_active() && !capture_paused_ && frames == encoded_frames_;
+        encoder_checks_without_frames_ = stuck ? encoder_checks_without_frames_ + 1 : 0;
+        encoded_frames_ = frames;
+        if (encoder_checks_without_frames_ >= kEncoderChecksWithoutFrames) recover_from_hang("The video encoder");
+    }
+
+    // OBS reports only clips that were written. If nothing is being written and
+    // no result arrived, the save failed; without this every later one would be
+    // turned away as "still being saved".
+    if (!save_pending_ || now - save_start_tick_ < kSaveStallMs) return;
+    if (obs_api::replay_last_path(replay_output_).empty()) {
+        save_stalled_since_ = 0;
         return;
     }
-    
-    LOG_INFO("[REPLAY] ==========================================");
-    LOG_INFO("[REPLAY] PIPELINE STATS");
-    LOG_INFO("[REPLAY] ==========================================");
-    
-    // Check video output status
-    video_t* video = obs_api::get_video();
-    if (video) {
-        LOG_INFO("[REPLAY] Video output: ACTIVE");
-    } else {
-        LOG_INFO("[REPLAY] Video output: NULL");
-    }
-    
-    // Check encoder status
-    auto& encoder = EncoderManager::instance();
-    auto& capture = CaptureManager::instance();
-    obs_encoder_t* video_enc = encoder.get_video_encoder();
-    obs_source_t* video_src = capture.get_video_source();
-    obs_source_t* output_src = capture.get_output_source();
-    
-    if (video_enc) {
-        const char* enc_id = obs_api::encoder_get_id(video_enc);
-        bool enc_active = obs_api::encoder_active(video_enc);
-        LOG_INFO("[REPLAY] Video encoder: " + std::string(enc_id ? enc_id : "NULL"));
-        LOG_INFO("[REPLAY] Encoder active: " + std::string(enc_active ? "YES" : "NO"));
-    } else {
-        LOG_INFO("[REPLAY] Video encoder: NULL");
-    }
-    
-    // Check source status
-    if (video_src) {
-        bool src_active = obs_api::source_active(video_src);
-        LOG_INFO("[REPLAY] Video source: VALID (active: " + std::string(src_active ? "YES" : "NO") + ")");
-    } else {
-        LOG_INFO("[REPLAY] Video source: NULL");
-    }
-    
-    // Check replay video source status
-    if (output_src) {
-        bool output_active = obs_api::source_active(output_src);
-        LOG_INFO("[REPLAY] Output source: VALID (active: " + std::string(output_active ? "YES" : "NO") + ")");
-    } else {
-        LOG_INFO("[REPLAY] Output source: NULL");
-    }
-    
-    LOG_INFO("[REPLAY] ==========================================");
+    if (!save_stalled_since_) save_stalled_since_ = now;
+    if (now - save_stalled_since_ < 1000) return;
+    LOG_ERROR("[REPLAY] The clip could not be written");
+    clear_save_pending("save failed");
+    if (save_callback_) save_callback_("", false);
 }
 
-void ReplayManager::on_replay_saved(void* data, calldata_t* calldata)
+void ReplayManager::wait_for_save(uint32_t timeout_ms)
 {
-    // Log pipeline stats on every save (for debugging)
-    static_cast<ReplayManager*>(data)->log_pipeline_stats();
-    
-    LOG_INFO("[REPLAY] ==========================================");
-    LOG_INFO("[REPLAY] SIGNAL CALLBACK: on_replay_saved");
-    LOG_INFO("[REPLAY] ==========================================");
-    
-    ReplayManager* self = static_cast<ReplayManager*>(data);
-    if (!self) {
-        LOG_ERROR("[REPLAY] CRITICAL: Self pointer is NULL!");
-        return;
-    }
-
-    LOG_INFO("[REPLAY] Callback data pointer valid");
-    LOG_INFO("[REPLAY] save_pending was: " + std::string(self->save_pending_.load() ? "TRUE" : "FALSE"));
-
-    const char* path = obs_api::calldata_string(calldata, "path");
-
-    LOG_INFO("[REPLAY] Processing save result...");
-    LOG_INFO("[REPLAY] Path from calldata: " + std::string(path ? path : "(NULL)"));
-
-    // Calculate save duration using consistent boot-tick units
-    uint64_t save_start_tick = self->save_start_tick_.load();
-    uint64_t save_end_tick = GetTickCount64();
-    uint64_t save_duration_ms = save_end_tick - save_start_tick;
-    LOG_INFO("[PERF] Save completed in " + std::to_string(save_duration_ms) + " ms");
-    if (save_duration_ms > 1000) {
-        LOG_WARNING("[PERF] Save took longer than 1 second - may cause CPU spike");
-    }
-
-    if (path) {
-        self->last_saved_file_ = path;
-        LOG_INFO("[REPLAY] SAVE SUCCESSFUL!");
-        LOG_INFO("  File Path: " + self->last_saved_file_);
-
-        // Log completion timestamp (UTC)
-        auto now_local = std::chrono::system_clock::now();
-        auto time_local = std::chrono::system_clock::to_time_t(now_local);
-        std::stringstream ss;
-        ss << std::put_time(std::gmtime(&time_local), "%Y-%m-%d %H:%M:%S");
-        LOG_INFO("  Timestamp: " + ss.str());
-
-        // Log file info
-        std::string dir = ConfigManager::instance().output_path();
-        LOG_INFO("  Output Directory: " + dir);
-
-        // Check if file exists
-        std::filesystem::path fspath(path);
-        if (std::filesystem::exists(fspath)) {
-            auto file_size = std::filesystem::file_size(fspath);
-            LOG_INFO("  File Size: " + std::to_string(file_size / 1024 / 1024) + " MB");
-            LOG_INFO("  File EXISTS: YES");
-
-            std::string current_game;
-            std::vector<ClipAudioTrackSnapshot> audio_tracks;
-            {
-                std::lock_guard<std::mutex> lock(self->current_game_mutex_);
-                current_game = self->current_game_;
-                audio_tracks = self->pending_audio_tracks_;
-            }
-            if (!current_game.empty() || audio_tracks.size() > 2) {
-                if (!current_game.empty()) {
-                    LOG_INFO("[GAME_TAG] Game detected for this clip: " + current_game);
-                }
-                std::string final_path;
-                const bool meta_ok = apply_clip_tag_and_metadata(path, dir, current_game, audio_tracks, final_path);
-                if (!final_path.empty()) {
-                    self->last_saved_file_ = final_path;
-                }
-                if (meta_ok) {
-                    LOG_INFO("[GAME_TAG] Saved clip metadata for: " + final_path);
-                }
-            } else {
-                LOG_INFO("[GAME_TAG] No game detected for this clip");
-            }
-        } else {
-            LOG_WARNING("  File EXISTS: NO (path may be incorrect)");
-        }
-
-        if (self->save_callback_) {
-            LOG_INFO("[REPLAY] Executing user callback...");
-            self->save_callback_(self->last_saved_file_, true);
-            LOG_INFO("[REPLAY] User callback completed");
-        } else {
-            LOG_WARNING("[REPLAY] No user callback registered");
-        }
-    } else {
-        LOG_WARNING("[REPLAY] Path from OBS is NULL - checking output directory for files...");
-
-        // Simply find the most recently created MP4 file with OBS naming pattern
-        std::string dir = ConfigManager::instance().output_path();
-        std::string latest_file;
-        uint64_t latest_creation_time = 0;
-
-        // Use the save start time captured at save_clip() time (FILETIME format)
-        uint64_t save_start = self->save_start_time_.load();
-
-        LOG_INFO("[REPLAY] Looking for most recently created OBS file...");
-
-        try {
-            WIN32_FIND_DATAA find_data;
-            std::string search_path = dir + "\\*.mp4";
-            HANDLE hFind = FindFirstFileA(search_path.c_str(), &find_data);
-
-            if (hFind != INVALID_HANDLE_VALUE) {
-                do {
-                    std::string filename = find_data.cFileName;
-                    std::string fullpath = dir + "\\" + filename;
-
-                    // Only accept files that START with date pattern YYYY-MM-DD_
-                    if (filename.length() < 19 || filename[4] != '-' || filename[7] != '-' || filename[10] != '_') {
-                        continue;
-                    }
-
-                    // Get file creation time
-                    FILETIME ft = find_data.ftCreationTime;
-                    ULARGE_INTEGER uli;
-                    uli.LowPart = ft.dwLowDateTime;
-                    uli.HighPart = ft.dwHighDateTime;
-                    uint64_t creation_time = uli.QuadPart;
-
-                    // Must be created after save started (both in FILETIME format)
-                    if (creation_time <= save_start) {
-                        continue;
-                    }
-
-                    LOG_INFO("  Found: " + filename);
-
-                    // Get the most recently created file
-                    if (creation_time > latest_creation_time) {
-                        latest_creation_time = creation_time;
-                        latest_file = fullpath;
-                    }
-                } while (FindNextFileA(hFind, &find_data));
-
-                FindClose(hFind);
-            }
-        } catch (...) {
-            LOG_ERROR("  Directory scan error");
-        }
-        
-        if (!latest_file.empty()) {
-            LOG_INFO("[REPLAY] File found despite NULL path - considering save SUCCESS");
-            LOG_INFO("  Actual File: " + latest_file);
-            self->last_saved_file_ = latest_file;
-
-            std::filesystem::path fspath(latest_file);
-            std::string current_game;
-            std::vector<ClipAudioTrackSnapshot> audio_tracks;
-            {
-                std::lock_guard<std::mutex> lock(self->current_game_mutex_);
-                current_game = self->current_game_;
-                audio_tracks = self->pending_audio_tracks_;
-            }
-            if (!current_game.empty() || audio_tracks.size() > 2) {
-                if (!current_game.empty()) {
-                    LOG_INFO("[GAME_TAG] Game detected for this clip (fallback path): " + current_game);
-                }
-                std::string final_path;
-                const bool meta_ok = apply_clip_tag_and_metadata(latest_file, dir, current_game, audio_tracks, final_path);
-                if (!final_path.empty()) {
-                    self->last_saved_file_ = final_path;
-                }
-                if (meta_ok) {
-                    LOG_INFO("[GAME_TAG] Saved clip metadata (fallback path) for: " + final_path);
-                }
-            } else {
-                LOG_INFO("[GAME_TAG] No game detected for this clip (fallback path)");
-            }
-
-            if (self->save_callback_) {
-                LOG_INFO("[REPLAY] Executing user callback with found file...");
-                self->save_callback_(self->last_saved_file_, true);
-            }
-        } else {
-            LOG_ERROR("[REPLAY] SAVE FAILED - No recent files found!");
-            LOG_ERROR("  Path is NULL - file may not have been written");
-            
-            if (self->save_callback_) {
-                LOG_INFO("[REPLAY] Executing user callback with failure...");
-                self->save_callback_("", false);
-            }
-        }
-    }
-    
-    self->clear_save_pending("save completed");
-    LOG_INFO("[REPLAY] ==========================================");
+    const uint64_t deadline = GetTickCount64() + timeout_ms;
+    while (save_pending_ && GetTickCount64() < deadline) Sleep(20);
 }
 
-void ReplayManager::on_replay_stopped(void* data, calldata_t* calldata)
+void ReplayManager::on_replay_saved(void* data, calldata_t*)
 {
-    (void)calldata;
-    
-    LOG_INFO("[REPLAY] ==========================================");
-    LOG_INFO("[REPLAY] SIGNAL CALLBACK: on_replay_stopped");
-    LOG_INFO("[REPLAY] ==========================================");
-    
-    ReplayManager* self = static_cast<ReplayManager*>(data);
-    if (!self) {
-        LOG_ERROR("[REPLAY] Self pointer is NULL in stop callback");
+    auto* self = static_cast<ReplayManager*>(data);
+    self->finish_save(obs_api::replay_last_path(self->replay_output_));
+}
+
+void ReplayManager::finish_save(const std::string& path)
+{
+    std::error_code error;
+    const std::filesystem::path file = paths::to_wide(path);
+    const auto size = path.empty() ? 0 : std::filesystem::file_size(file, error);
+    if (path.empty() || error || size == 0) {
+        LOG_ERROR("[REPLAY] The saved clip is missing or empty: " + path);
+        clear_save_pending("save failed");
+        if (save_callback_) save_callback_("", false);
         return;
     }
+    LOG_INFO("[REPLAY] Saved " + path + " (" + std::to_string(size / 1024 / 1024) + " MB) in " +
+        std::to_string(GetTickCount64() - save_start_tick_) + " ms");
+    last_saved_file_ = path;
 
-    const LifecycleState previous_state = self->lifecycle_state();
-    LOG_INFO("[REPLAY] Lifecycle state was: " + std::string(lifecycle_state_name(previous_state)));
+    std::string game;
+    std::vector<ClipAudioTrackSnapshot> audio_tracks;
+    {
+        std::lock_guard<std::mutex> lock(current_game_mutex_);
+        game = current_game_;
+        audio_tracks = pending_audio_tracks_;
+    }
+    std::string final_path;
+    apply_clip_tag_and_metadata(path, paths::to_utf8(file.parent_path().wstring()), game, audio_tracks, final_path);
+    if (!final_path.empty()) last_saved_file_ = final_path;
+
+    clear_save_pending("save completed");
+    if (save_callback_) save_callback_(last_saved_file_, true);
+}
+
+void ReplayManager::on_replay_stopped(void* data, calldata_t*)
+{
+    auto* self = static_cast<ReplayManager*>(data);
+    const bool expected = self->lifecycle_state() == LifecycleState::Stopping;
+    const char* reason = obs_api::output_get_last_error(self->replay_output_);
+    LOG_INFO("[REPLAY] Buffer stopped" + std::string(expected ? "" : " by itself") + (reason ? std::string(": ") + reason : ""));
+    if (!expected) self->quick_failures_ = GetTickCount64() - self->started_at_ < kQuickFailureMs ? self->quick_failures_ + 1 : 0;
+    const bool lost_save = self->save_pending_;
     self->set_lifecycle_state(LifecycleState::Inactive);
-    LOG_INFO("[REPLAY] Lifecycle state set to Inactive");
     self->clear_save_pending("replay stopped");
-    LOG_INFO("[REPLAY] Buffer stopped recording");
+    if (lost_save && self->save_callback_) self->save_callback_("", false);
 }
 
-void ReplayManager::start_render_thread()
+void ReplayManager::restart_performance_log()
 {
-    LOG_INFO("[REPLAY] Starting render thread...");
-    LOG_INFO("[PERF] NOTE: Render thread optimized - runs at 0.2 Hz (not 60 Hz)");
-    LOG_INFO("[PERF] OBS handles frame production internally, thread is for health checks only");
-
-    if (render_thread_running_.load()) {
-        LOG_WARNING("[REPLAY] Render thread already running");
-        return;
-    }
-
-    render_thread_running_.store(true);
-    render_thread_ = std::thread(&ReplayManager::render_thread_loop, this);
-
-    LOG_INFO("[REPLAY] Render thread started successfully");
-}
-
-void ReplayManager::stop_render_thread()
-{
-    LOG_INFO("[REPLAY] Stopping render thread...");
-    
-    if (!render_thread_running_.load()) {
-        LOG_WARNING("[REPLAY] Render thread not running");
-        return;
-    }
-    
-    render_thread_running_.store(false);
-    health_check_cv_.notify_all();
-    
-    if (render_thread_.joinable()) {
-        render_thread_.join();
-    }
-    
-    LOG_INFO("[REPLAY] Render thread stopped successfully");
-}
-
-void ReplayManager::render_thread_loop()
-{
-    LOG_INFO("[REPLAY] Render thread loop started (health check every 5 seconds)");
-
-    // OPTIMIZATION: OBS handles frame production internally from active sources.
-    // This thread only needs to do periodic health checks, not run at 60 FPS.
-    // Changed from 16ms (60 FPS) to 5000ms (0.2 Hz) - massive CPU savings!
-    const auto check_interval = std::chrono::milliseconds(5000);
-
-    last_stats_time_.store(GetTickCount64());
+    next_stats_ = GetTickCount64() + kStatsIntervalMs;
     previous_performance_snapshot_ = capture_performance_snapshot();
-
-    while (render_thread_running_.load()) {
-        auto start_time = std::chrono::steady_clock::now();
-
-        // Periodic health check and stats logging
-        health_check_count_.fetch_add(1);
-
-        // Log performance stats every 30 seconds
-        uint64_t now = GetTickCount64();
-        uint64_t last_stats = last_stats_time_.load();
-        if (now - last_stats >= 30000) {
-            log_performance_stats();
-            last_stats_time_.store(now);
-        }
-
-        // Sleep for check interval
-        auto end_time = std::chrono::steady_clock::now();
-        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
-
-        if (elapsed < check_interval) {
-            std::unique_lock<std::mutex> lock(health_check_mutex_);
-            health_check_cv_.wait_for(lock, check_interval - elapsed,
-                [this]() { return !render_thread_running_.load(); });
-        }
-    }
-
-    LOG_INFO("[REPLAY] Render thread loop exited");
 }
 
 ReplayManager::PerformanceSnapshot ReplayManager::capture_performance_snapshot() const
@@ -1125,8 +807,7 @@ void ReplayManager::log_performance_stats()
            << " cpu_pct=" << cpu_percent
            << " working_set_mb=" << working_set_mb
            << " private_mb=" << private_mb
-           << " source=" << source_width << "x" << source_height
-           << " health_checks=" << health_check_count_.load();
+           << " source=" << source_width << "x" << source_height;
     LOG_INFO(sample.str());
 }
 

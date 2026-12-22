@@ -22,6 +22,8 @@ struct VideoConfig {
     std::string capture_window;
     bool capture_cursor = true;
     int monitor = 0;
+    std::string monitor_id; // Windows device path. Survives other displays coming and going.
+    bool pause_when_away = true;
 };
 
 struct PerAppTrackConfig {

@@ -4,6 +4,8 @@ const rcedit = require('rcedit')
 const os = require('os')
 const { execFile } = require('child_process')
 const { promisify } = require('util')
+const runtimeManifest = require('./runtimeManifest.cjs')
+const { assertRuntimeTree, assertAppBinaries } = require('./packageGuard.cjs')
 
 const execFileAsync = promisify(execFile)
 
@@ -14,7 +16,7 @@ async function verifyRuntimeDependencies(appOutDir, executable) {
     const archive = path.join(appOutDir, 'resources', 'app.asar')
     // Only main-process packages are loaded by Node; renderer dependencies
     // (including React and Zustand) are already bundled by Vite.
-    const imports = ['fluent-ffmpeg', 'chokidar']
+    const imports = ['fluent-ffmpeg']
       .map(
         name =>
           `require(${JSON.stringify(path.join(appOutDir, 'resources', 'app.asar', 'node_modules', name))})`
@@ -95,4 +97,14 @@ exports.default = async function afterPack(context) {
   }
 
   await verifyRuntimeDependencies(context.appOutDir, exeTargets[0].path)
+
+  // Check what actually ships, after every hook has touched it: the recorder
+  // folder against its exact file list, then every other binary in the app.
+  assertRuntimeTree(path.join(context.appOutDir, 'resources', 'bin'), runtimeManifest)
+  assertAppBinaries(context.appOutDir, runtimeManifest)
+  for (const notice of runtimeManifest.licenses) {
+    const noticePath = path.join(context.appOutDir, 'resources', 'licenses', notice.to)
+    if (!fs.existsSync(noticePath)) throw new Error(`Missing licence notice: ${noticePath}`)
+  }
+  console.log('  • verified packaged binaries, recorder folder and licence notices')
 }

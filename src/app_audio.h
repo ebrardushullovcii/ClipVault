@@ -45,8 +45,8 @@ public:
     // Number of active per-app OBS audio tracks (0..4).
     size_t slot_count() const;
 
-    // True if a new audio session notification arrived since last sync_routes().
-    bool consume_session_dirty() { return sessions_dirty_.exchange(false); }
+    // True if an app started playing sound or a captured app exited since the last sync_routes().
+    bool needs_sync();
 
     // Snapshot all 2..6 tracks for writing into clips-metadata/<clip>.json on F9 save.
     std::vector<ClipAudioTrackSnapshot> snapshot_clip_tracks(
@@ -61,6 +61,7 @@ private:
     AppAudioManager& operator=(const AppAudioManager&) = delete;
 
     void start_session_watcher();
+    void watch_outputs();
     void stop_session_watcher();
 
     std::atomic<bool> active_{false};

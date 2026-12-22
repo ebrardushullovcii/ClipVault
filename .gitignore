@@ -81,6 +81,7 @@ debug_startup.log
 # Third party source (we clone this separately)
 third_party/obs-studio-src/
 third_party/obs-download/
+third_party/ffmpeg/
 third_party/*.zip
 
 # Node modules (UI dependencies)
@@ -95,7 +96,12 @@ dist/
 ui/release/
 ui/build/*
 !ui/build/afterPack.cjs
+!ui/build/beforePack.cjs
 !ui/build/installer.nsh
+!ui/build/packageGuard.cjs
+!ui/build/peFile.cjs
+!ui/build/runtimeManifest.cjs
+!ui/build/stageRuntime.cjs
 
 # Allow specific packaged assets under ui/resources/bin
 !ui/resources/bin/

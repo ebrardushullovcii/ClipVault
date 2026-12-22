@@ -213,28 +213,6 @@ if ($Node -and (Test-Path $BackendExe) -and (Test-Path $AppIcon)) {
     Write-Host "  WARNING: Skipping icon update because node, icon.ico, or ClipVault.exe is missing" -ForegroundColor Yellow
 }
 
-# Copy FFmpeg tools (required for video metadata and thumbnails)
-Write-Host "`n[Copy] Copying FFmpeg tools..."
-$FFmpegTools = @("ffprobe.exe", "ffmpeg.exe")
-
-$FFprobeCommand = Get-Command ffprobe -ErrorAction SilentlyContinue
-if ($FFprobeCommand) {
-    $FFmpegPath = $FFprobeCommand.Source | Split-Path
-    foreach ($tool in $FFmpegTools) {
-        $Src = Join-Path $FFmpegPath $tool
-        if (Test-Path $Src) {
-            Copy-Item $Src $DestDir -Force
-            Write-Host "  Copied: $tool" -ForegroundColor Gray
-        } else {
-            Write-Host "  WARNING: $tool not found" -ForegroundColor Yellow
-        }
-    }
-} elseif ($FFmpegTools | Where-Object { -not (Test-Path (Join-Path $DestDir $_)) }) {
-    Write-Host "  WARNING: ffprobe is not on PATH and bundled FFmpeg tools are incomplete" -ForegroundColor Yellow
-} else {
-    Write-Host "  Bundled FFmpeg tools already present" -ForegroundColor Gray
-}
-
 # Copy clip saved sound (notification)
 Write-Host "`n[Copy] Copying clip saved sound..."
 $ClipSoundSrc = Join-Path $ProjectRoot "ui/resources/bin/clip_saved.wav"
@@ -246,31 +224,18 @@ if (Test-Path $ClipSoundSrc) {
     Write-Host "  WARNING: clip_saved.wav not found in ui/resources/bin" -ForegroundColor Yellow
 }
 
-# Copy NVENC files (required for NVENC hardware encoding)
-Write-Host "`n[Copy] Copying NVENC files for hardware encoding..."
-
-# Copy obs-nvenc.dll plugin
-$NVEncSource = Join-Path $ProjectRoot "third_party/obs-download/obs-plugins/64bit/obs-nvenc.dll"
-$NVEncDest = Join-Path $DestDir "obs-plugins/64bit/obs-nvenc.dll"
-if (Test-Path $NVEncSource) {
-    $NVEncDestDir = Split-Path $NVEncDest -Parent
-    if (!(Test-Path $NVEncDestDir)) {
-        New-Item -ItemType Directory -Path $NVEncDestDir -Force | Out-Null
-    }
-    Copy-Item $NVEncSource $NVEncDest -Force
-    Write-Host "  Copied: obs-nvenc.dll" -ForegroundColor Gray
-} else {
-    Write-Host "  WARNING: obs-nvenc.dll not found in third_party/obs-download" -ForegroundColor Yellow
+# Third-party runtime files: OBS plugins and helpers, the pinned FFmpeg tools
+# and the Visual C++ runtime. The same list (ui/build/runtimeManifest.cjs)
+# fills this folder and the packaged app.
+Write-Host "`n[Runtime] Syncing runtime files into bin/..."
+if (!$Node) {
+    Write-Host "ERROR: node not found; it fetches the pinned FFmpeg build" -ForegroundColor Red
+    exit 1
 }
-
-# Copy obs-nvenc-test.exe (CRITICAL: OBS uses this to detect NVENC capability)
-$NVEncTestSource = Join-Path $ProjectRoot "third_party/obs-download/bin/64bit/obs-nvenc-test.exe"
-$NVEncTestDest = Join-Path $DestDir "obs-nvenc-test.exe"
-if (Test-Path $NVEncTestSource) {
-    Copy-Item $NVEncTestSource $NVEncTestDest -Force
-    Write-Host "  Copied: obs-nvenc-test.exe (NVENC capability detector)" -ForegroundColor Gray
-} else {
-    Write-Host "  WARNING: obs-nvenc-test.exe not found - NVENC may not work!" -ForegroundColor Yellow
+& $Node.Source (Join-Path $ProjectRoot "ui/build/stageRuntime.cjs") --dev
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "ERROR: Could not prepare the runtime files in bin/" -ForegroundColor Red
+    exit 1
 }
 
 # Run

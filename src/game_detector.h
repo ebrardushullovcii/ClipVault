@@ -69,7 +69,8 @@ public:
     std::string detect_game_from_foreground();
 
     // Sample active game once per second into the rolling buffer_seconds history and update locked game.
-    void poll_active_game(const CaptureWindow& captured_game_window, int buffer_seconds);
+    // `running_game` is this second's find_game_capture_window() result.
+    void poll_active_game(const CaptureWindow& captured_game_window, const CaptureWindow& running_game, int buffer_seconds);
 
     // Returns the currently locked running game (stays locked across Alt-Tab to Discord/browser).
     ActiveGameState locked_game() const;

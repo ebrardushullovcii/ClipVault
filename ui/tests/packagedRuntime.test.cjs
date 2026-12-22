@@ -19,7 +19,7 @@ test('packaged load check rejects a missing transitive module and accepts a comp
       const source = path.join(dir, 'source')
       const resources = path.join(dir, 'resources')
       await fs.mkdir(resources, { recursive: true })
-      for (const name of ['fluent-ffmpeg', 'chokidar', ...(complete ? ['isexe'] : [])]) {
+      for (const name of ['fluent-ffmpeg', ...(complete ? ['isexe'] : [])]) {
         const module = path.join(source, 'node_modules', name)
         await fs.mkdir(module, { recursive: true })
         await fs.writeFile(

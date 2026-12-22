@@ -14,16 +14,19 @@ const electronAPI: ElectronAPI = {
   getSettings: () => ipcRenderer.invoke('settings:get'),
   saveSettings: (settings: AppSettings) => ipcRenderer.invoke('settings:save', settings),
   restartBackend: () => ipcRenderer.invoke('backend:restart'),
+  getRecorderStatus: () => ipcRenderer.invoke('recorder:getStatus'),
   setStartup: (enabled: boolean) => ipcRenderer.invoke('settings:setStartup', enabled),
 
   // System
   getMonitors: () => ipcRenderer.invoke('system:getMonitors'),
+  getGpuVendors: () => ipcRenderer.invoke('system:getGpuVendors'),
   getCaptureWindows: () => ipcRenderer.invoke('system:getCaptureWindows'),
   getAudioDevices: (type: 'output' | 'input') => ipcRenderer.invoke('audio:getDevices', type),
   getAudioApps: () => ipcRenderer.invoke('audio:getApps'),
 
   // Clips
   getClipsList: () => ipcRenderer.invoke('clips:getList'),
+  getClipPaths: () => ipcRenderer.invoke('clips:getPaths'),
   getClip: (clipId: string) => ipcRenderer.invoke('clips:get', clipId),
   saveClipMetadata: (clipId: string, metadata: ClipMetadata) =>
     ipcRenderer.invoke('clips:saveMetadata', clipId, metadata),

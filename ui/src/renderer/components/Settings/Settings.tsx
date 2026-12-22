@@ -10,6 +10,8 @@ import {
   Monitor,
   HardDrive,
   Power,
+  AlertCircle,
+  CheckCircle,
 } from 'lucide-react'
 import type {
   AppSettings,
@@ -17,8 +19,11 @@ import type {
   AudioDeviceInfo,
   MonitorInfo,
   CaptureWindowInfo,
+  GpuVendor,
 } from '../../types/electron'
 import { PerAppAudioSection } from './PerAppAudioSection'
+import { hotkeyFromEvent } from '../../utils/hotkey'
+import { encoderChoices } from '../../utils/encoders'
 import {
   getQualityPresetId,
   qualityPresetIds,
@@ -135,55 +140,9 @@ const HotkeyInput: React.FC<HotkeyInputProps> = ({
     e.preventDefault()
     e.stopPropagation()
 
-    // Ignore standalone modifier keys
-    if (['Control', 'Alt', 'Shift', 'Meta', 'Command', 'Option'].includes(e.key)) {
-      return
-    }
-
-    // Build the hotkey string
-    const modifiers: string[] = []
-    if (e.ctrlKey) modifiers.push('Ctrl')
-    if (e.altKey) modifiers.push('Alt')
-    if (e.shiftKey) modifiers.push('Shift')
-    if (e.metaKey) modifiers.push('Win')
-
-    // Get the main key
-    let key = e.key
-    if (key.length === 1) {
-      key = key.toUpperCase()
-    } else if (key.startsWith('F') && /^F\d+$/.test(key)) {
-      // Keep F1-F24 as-is
-    } else if (key === 'Escape') {
-      key = 'Esc'
-    } else if (key === 'Delete') {
-      key = 'Del'
-    } else if (key === 'Insert') {
-      key = 'Ins'
-    } else if (key === 'PageUp') {
-      key = 'PgUp'
-    } else if (key === 'PageDown') {
-      key = 'PgDown'
-    } else if (key === 'ArrowUp') {
-      key = 'Up'
-    } else if (key === 'ArrowDown') {
-      key = 'Down'
-    } else if (key === 'ArrowLeft') {
-      key = 'Left'
-    } else if (key === 'ArrowRight') {
-      key = 'Right'
-    } else if (key === 'Backspace') {
-      key = 'Backspace'
-    } else if (key === 'Tab') {
-      key = 'Tab'
-    } else if (key === 'Enter') {
-      key = 'Enter'
-    } else if (key === 'Space') {
-      key = 'Space'
-    }
-
-    // Combine modifiers and key
-    const hotkeyString = [...modifiers, key].join('+')
-    onChange(hotkeyString)
+    const hotkey = hotkeyFromEvent(e)
+    if (!hotkey) return
+    onChange(hotkey)
     setIsRecording(false)
   }
 
@@ -234,7 +193,7 @@ const HotkeyInput: React.FC<HotkeyInputProps> = ({
       {value && (
         <button
           onClick={clearHotkey}
-          className="hover:border-error hover:text-error rounded-lg border border-border bg-background-tertiary px-3 py-2 text-sm text-text-secondary transition-colors"
+          className="rounded-lg border border-border bg-background-tertiary px-3 py-2 text-sm text-text-secondary transition-colors hover:border-error hover:text-error"
         >
           Clear
         </button>
@@ -252,6 +211,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
   const [isSettingStartup, setIsSettingStartup] = useState(false)
   const [saveSuccess, setSaveSuccess] = useState(false)
   const [monitors, setMonitors] = useState<MonitorInfo[]>([])
+  const [gpuVendors, setGpuVendors] = useState<GpuVendor[]>([])
   const [captureWindows, setCaptureWindows] = useState<CaptureWindowInfo[]>([])
   const [windowsLoading, setWindowsLoading] = useState(false)
   const [windowsError, setWindowsError] = useState<string | null>(null)
@@ -266,6 +226,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
   useEffect(() => {
     loadSettings()
     loadMonitors()
+    loadGpuVendors()
     loadAudioDevices()
     void loadCaptureWindows()
     void loadAudioApps()
@@ -292,6 +253,14 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
       console.error('Error loading settings:', err)
     } finally {
       setLoading(false)
+    }
+  }
+
+  const loadGpuVendors = async () => {
+    try {
+      setGpuVendors(await window.electronAPI.getGpuVendors())
+    } catch (err) {
+      console.error('Error detecting GPUs:', err)
     }
   }
 
@@ -466,7 +435,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
     if (!settings || settings.video.capture_target !== 'monitor' || monitors.length === 0)
       return allResolutionPresets
 
-    const selectedMonitor = monitors.find(m => m.id === settings.video.monitor) || monitors[0]
+    const selectedMonitor = monitors.find(m => m.id === selectedMonitorId) || monitors[0]
     if (!selectedMonitor) return allResolutionPresets
 
     // Filter presets that fit within the monitor's resolution
@@ -480,6 +449,21 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
     if (!settings) return 'balanced'
     return getQualityPresetId(settings.video.quality)
   }
+
+  // Displays are renumbered when one is unplugged, so remember the device as well.
+  const selectMonitor = useCallback((monitor: MonitorInfo) => {
+    setSettings(prev =>
+      prev
+        ? {
+            ...prev,
+            video: { ...prev.video, monitor: monitor.id, monitor_id: monitor.device_id ?? '' },
+          }
+        : null
+    )
+  }, [])
+  const selectedMonitorId =
+    monitors.find(m => m.device_id && m.device_id === settings?.video.monitor_id)?.id ??
+    settings?.video.monitor
 
   // Calculate estimated file size
   const estimatedSize = useMemo(() => {
@@ -524,6 +508,13 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
   const availablePresets = getAvailableResolutionPresets()
   const currentPreset = getCurrentQualityPreset()
 
+  const encoders = encoderChoices(gpuVendors, settings.video.encoder)
+  // AQ is an NVENC setting; AMD and Intel recording ignores it
+  const usesNvenc =
+    settings.video.encoder === 'nvenc' ||
+    (settings.video.encoder === 'auto' &&
+      (gpuVendors.length === 0 || gpuVendors.includes('nvidia')))
+
   return (
     <div className="flex h-full flex-col">
       {/* Header */}
@@ -538,8 +529,21 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-3">
-          {saveSuccess && <span className="text-success text-sm">Settings saved</span>}
-          {hasChanges && <span className="text-warning text-sm">Unsaved changes</span>}
+          {saveSuccess && !hasChanges && (
+            <span
+              role="status"
+              className="flex items-center gap-1.5 text-sm font-medium text-success"
+            >
+              <CheckCircle className="h-4 w-4" />
+              Settings saved
+            </span>
+          )}
+          {hasChanges && (
+            <span className="flex items-center gap-2 text-sm font-medium text-warning">
+              <span className="h-2 w-2 rounded-full bg-warning" />
+              Unsaved changes
+            </span>
+          )}
           <button
             onClick={handleReset}
             disabled={!hasChanges || saving}
@@ -551,7 +555,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
           <button
             onClick={handleSave}
             disabled={!hasChanges || saving}
-            className="flex items-center gap-2 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-accent-primary/90 disabled:opacity-50"
+            className="flex items-center gap-2 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-background-primary transition-colors hover:bg-accent-hover disabled:opacity-50"
           >
             <Save className="h-4 w-4" />
             {saving ? 'Saving...' : 'Save Changes'}
@@ -567,11 +571,19 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
 
       {/* Error Message */}
       {error && (
-        <div className="bg-error/10 text-error mx-6 mt-4 rounded-lg px-4 py-3 text-sm">{error}</div>
+        <div className="shrink-0 pl-6 pr-8 pt-4">
+          <div
+            role="alert"
+            className="mx-auto flex max-w-4xl items-start gap-2.5 rounded-lg border border-error/40 bg-error/10 px-4 py-3 text-sm text-error"
+          >
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            {error}
+          </div>
+        </div>
       )}
 
       {/* Settings Content */}
-      <div className="flex-1 overflow-y-auto p-6">
+      <div className="flex-1 overflow-y-auto bg-background-primary p-6">
         <div className="mx-auto max-w-4xl space-y-8">
           {/* Video & Capture Settings */}
           <section className="rounded-xl border border-border bg-background-secondary p-6">
@@ -688,19 +700,19 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                       {monitors.map(monitor => (
                         <button
                           key={monitor.id}
-                          onClick={() => updateVideoSetting('monitor', monitor.id)}
+                          onClick={() => selectMonitor(monitor)}
                           className={`flex items-center gap-3 rounded-lg border p-4 text-left transition-all ${
-                            settings.video.monitor === monitor.id
+                            selectedMonitorId === monitor.id
                               ? 'border-accent-primary bg-accent-primary/10'
                               : 'border-border bg-background-tertiary hover:border-accent-primary/50'
                           }`}
                         >
                           <Monitor
-                            className={`h-5 w-5 ${settings.video.monitor === monitor.id ? 'text-accent-primary' : 'text-text-muted'}`}
+                            className={`h-5 w-5 ${selectedMonitorId === monitor.id ? 'text-accent-primary' : 'text-text-muted'}`}
                           />
                           <div>
                             <div
-                              className={`text-sm font-medium ${settings.video.monitor === monitor.id ? 'text-accent-primary' : 'text-text-primary'}`}
+                              className={`text-sm font-medium ${selectedMonitorId === monitor.id ? 'text-accent-primary' : 'text-text-primary'}`}
                             >
                               {monitor.name} {monitor.primary && '(Primary)'}
                             </div>
@@ -735,7 +747,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                           className={`rounded-lg border px-4 py-2 text-sm transition-colors ${
                             settings.video.capture_method === method
                               ? 'border-accent-primary bg-accent-primary/10 text-accent-primary'
-                              : 'hover:border-border-hover border-border bg-background-tertiary text-text-secondary'
+                              : 'border-border bg-background-tertiary text-text-secondary hover:border-accent-primary/50'
                           }`}
                         >
                           {label}
@@ -766,13 +778,16 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                     </span>
                   </span>
                   <span
-                    className={`rounded-full px-3 py-1 text-xs font-medium ${
-                      settings.video.capture_cursor
-                        ? 'bg-accent-primary/15 text-accent-primary'
-                        : 'bg-background-secondary text-text-muted'
+                    aria-hidden="true"
+                    className={`relative ml-4 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                      settings.video.capture_cursor ? 'bg-accent-primary' : 'bg-accent-disabled'
                     }`}
                   >
-                    {settings.video.capture_cursor ? 'On' : 'Off'}
+                    <span
+                      className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                        settings.video.capture_cursor ? 'translate-x-[22px]' : 'translate-x-0.5'
+                      }`}
+                    />
                   </span>
                 </button>
               </div>
@@ -808,7 +823,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                     Higher resolutions use more GPU, RAM, and storage.
                   </p>
                   {monitors.length > 0 && availablePresets.length < allResolutionPresets.length && (
-                    <p className="text-text-warning mt-2 text-xs">
+                    <p className="mt-2 text-xs text-warning">
                       Some options hidden - exceed monitor resolution
                     </p>
                   )}
@@ -916,29 +931,21 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                 <label className="mb-2 block text-sm font-medium text-text-secondary">
                   Encoder
                 </label>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                  {(
-                    [
-                      [
-                        'auto',
-                        'Auto (Recommended)',
-                        'Uses NVENC when available, then CPU fallback.',
-                      ],
-                      ['nvenc', 'NVENC (GPU)', 'Lowest CPU use. Requires a compatible NVIDIA GPU.'],
-                      ['x264', 'x264 (CPU)', 'Uses more CPU and avoids the NVIDIA video encoder.'],
-                    ] as const
-                  ).map(([encoder, label, description]) => (
+                <div
+                  className={`grid grid-cols-1 gap-3 ${encoders.length === 4 ? 'sm:grid-cols-2' : 'sm:grid-cols-3'}`}
+                >
+                  {encoders.map(({ value: encoder, label, description }) => (
                     <button
                       key={encoder}
                       onClick={() => updateVideoSetting('encoder', encoder)}
-                      className={`rounded-lg border px-4 py-2 text-sm font-medium transition-all ${
+                      className={`flex flex-col rounded-lg border p-3 text-left text-sm font-medium transition-all ${
                         settings.video.encoder === encoder
                           ? 'border-accent-primary bg-accent-primary/10 text-accent-primary'
-                          : 'border-border bg-background-tertiary text-text-secondary hover:border-accent-primary/50'
+                          : 'border-border bg-background-tertiary text-text-primary hover:border-accent-primary/50'
                       }`}
                     >
                       <span className="block">{label}</span>
-                      <span className="mt-1 block text-left text-xs font-normal text-text-muted">
+                      <span className="mt-1 block text-xs font-normal text-text-muted">
                         {description}
                       </span>
                     </button>
@@ -962,7 +969,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                         [
                           'av1',
                           'AV1 · Smaller files',
-                          'Requires NVIDIA RTX 40-series or newer. Uses H.264 if AV1 cannot start.',
+                          'Needs an NVIDIA RTX 40, AMD RX 7000, Intel Arc or newer GPU. Uses H.264 if AV1 cannot start.',
                         ],
                       ] as const
                     ).map(([codec, label, description]) => (
@@ -973,10 +980,18 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                         className={`rounded-lg border p-3 text-left transition-colors ${
                           settings.video.codec === codec
                             ? 'border-accent-primary bg-accent-primary/10'
-                            : 'hover:border-border-hover border-border bg-background-tertiary'
+                            : 'border-border bg-background-tertiary hover:border-accent-primary/50'
                         }`}
                       >
-                        <div className="text-sm font-medium text-text-primary">{label}</div>
+                        <div
+                          className={`text-sm font-medium ${
+                            settings.video.codec === codec
+                              ? 'text-accent-primary'
+                              : 'text-text-primary'
+                          }`}
+                        >
+                          {label}
+                        </div>
                         <div className="mt-1 text-xs text-text-muted">{description}</div>
                       </button>
                     ))}
@@ -986,40 +1001,42 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                     less disk space and replay-buffer RAM, but playback may use more CPU. Export as
                     H.264 when sharing with a device or editor that does not support AV1.
                   </p>
-                  <label className="mt-4 flex cursor-pointer items-start gap-3">
-                    <input
-                      type="checkbox"
-                      checked={settings.video.adaptive_quantization}
-                      onChange={event =>
-                        updateVideoSetting('adaptive_quantization', event.target.checked)
-                      }
-                      className="mt-1 accent-accent-primary"
-                    />
-                    <span>
-                      <span className="block text-sm font-medium text-text-secondary">
-                        Adaptive Quantization (AQ)
+                  {usesNvenc && (
+                    <label className="mt-4 flex cursor-pointer items-start gap-3">
+                      <input
+                        type="checkbox"
+                        checked={settings.video.adaptive_quantization}
+                        onChange={event =>
+                          updateVideoSetting('adaptive_quantization', event.target.checked)
+                        }
+                        className="mt-1 accent-accent-primary"
+                      />
+                      <span>
+                        <span className="block text-sm font-medium text-text-secondary">
+                          Adaptive Quantization (AQ)
+                        </span>
+                        <span className="mt-1 block text-xs text-text-muted">
+                          Adjusts compression across the image to improve perceived quality. Turn
+                          off to try reducing GPU work; image quality and file size may change.
+                          Resolution, frame rate, and audio are unchanged.
+                        </span>
                       </span>
-                      <span className="mt-1 block text-xs text-text-muted">
-                        Adjusts compression across the image to improve perceived quality. Turn off
-                        to try reducing GPU work; image quality and file size may change.
-                        Resolution, frame rate, and audio are unchanged.
-                      </span>
-                    </span>
-                  </label>
+                    </label>
+                  )}
                 </div>
               )}
 
               {settings.video.encoder === 'x264' && (
                 <p className="text-xs text-text-muted">
-                  CPU recording uses H.264. AV1 and the NVENC AQ setting apply when using Auto or
-                  NVENC.
+                  CPU recording uses H.264. AV1 and compression effort apply when recording with the
+                  graphics card.
                 </p>
               )}
 
               {settings.video.encoder !== 'x264' && (
                 <div>
                   <label className="mb-2 block text-sm font-medium text-text-secondary">
-                    NVENC Compression Effort
+                    GPU Compression Effort
                   </label>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                     {(
@@ -1047,10 +1064,18 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                         className={`rounded-lg border p-3 text-left transition-colors ${
                           settings.video.nvenc_preset === preset
                             ? 'border-accent-primary bg-accent-primary/10'
-                            : 'hover:border-border-hover border-border bg-background-tertiary'
+                            : 'border-border bg-background-tertiary hover:border-accent-primary/50'
                         }`}
                       >
-                        <div className="text-sm font-medium text-text-primary">{label}</div>
+                        <div
+                          className={`text-sm font-medium ${
+                            settings.video.nvenc_preset === preset
+                              ? 'text-accent-primary'
+                              : 'text-text-primary'
+                          }`}
+                        >
+                          {label}
+                        </div>
                         <div className="mt-1 text-xs text-text-muted">{description}</div>
                       </button>
                     ))}
@@ -1058,7 +1083,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                   <p className="mt-2 text-xs text-text-muted">
                     This changes how hard the GPU video encoder works, not the selected image
                     quality. P1 leaves the most encoder capacity for another recorder or stream. P3
-                    compresses more efficiently. CPU use stays low with NVENC; RAM and file size may
+                    compresses more efficiently. CPU use stays low either way; RAM and file size may
                     change slightly.
                   </p>
                 </div>
@@ -1078,14 +1103,14 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                       Based on {formatDuration(settings.buffer_seconds)} @ {settings.video.width}x
                       {settings.video.height} with {qualityPresets[currentPreset].label} quality
                     </div>
-                    <div className="mt-0.5 text-xs italic text-text-muted/60">
+                    <div className="mt-0.5 text-xs italic text-text-muted">
                       Typical range: {estimatedSize.range}. Fast motion and fine detail use more
                       space.
                       {settings.video.codec === 'av1' &&
                         settings.video.encoder !== 'x264' &&
                         ' AV1 usually uses less space; savings depend on the scene.'}
                     </div>
-                    <div className="mt-0.5 text-xs text-text-muted/60">
+                    <div className="mt-0.5 text-xs text-text-muted">
                       The rolling video buffer uses roughly this much RAM, plus normal app and OBS
                       overhead.
                     </div>
@@ -1182,7 +1207,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                     onChange={e => updateAudioSetting('system_audio_enabled', e.target.checked)}
                     className="peer sr-only"
                   />
-                  <div className="relative h-6 w-11 rounded-full bg-background-primary after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px] peer-focus:outline-none peer-disabled:opacity-60" />
+                  <div className="relative h-6 w-11 rounded-full bg-accent-disabled after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px] peer-focus:outline-none peer-disabled:opacity-60" />
                 </label>
               </div>
 
@@ -1226,7 +1251,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                     onChange={e => updateAudioSetting('microphone_enabled', e.target.checked)}
                     className="peer sr-only"
                   />
-                  <div className="relative h-6 w-11 rounded-full bg-background-primary after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px] peer-focus:outline-none" />
+                  <div className="relative h-6 w-11 rounded-full bg-accent-disabled after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px] peer-focus:outline-none" />
                 </label>
               </div>
 
@@ -1338,7 +1363,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                       [
                         'av1',
                         'AV1 · Better quality per MB',
-                        'Recommended for Discord. Uses the RTX 40-series GPU encoder.',
+                        'Recommended for Discord. Takes longer on graphics cards without AV1 encoding.',
                       ],
                       [
                         'h264',
@@ -1545,12 +1570,48 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                     }
                   }}
                   className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
-                    settings.ui?.start_with_windows ? 'bg-accent-primary' : 'bg-background-tertiary'
+                    settings.ui?.start_with_windows ? 'bg-accent-primary' : 'bg-accent-disabled'
                   } ${isSettingStartup ? 'cursor-not-allowed opacity-60' : ''}`}
                 >
                   <span
-                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                      settings.ui?.start_with_windows ? 'translate-x-6' : 'translate-x-1'
+                    className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                      settings.ui?.start_with_windows ? 'translate-x-[22px]' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* Pause While Away */}
+              <div className="flex items-center justify-between gap-6">
+                <div>
+                  <div className="block text-sm font-medium text-text-primary">
+                    Pause while you&apos;re away
+                  </div>
+                  <p className="text-xs text-text-muted">
+                    Rests when the PC is locked, the display is off, or nothing was touched, played
+                    or heard for 5 minutes. Keeps the last {formatDuration(settings.buffer_seconds)}{' '}
+                    and continues the moment you&apos;re back.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.video.pause_when_away !== false}
+                  aria-label="Pause while you're away"
+                  onClick={() =>
+                    updateVideoSetting('pause_when_away', settings.video.pause_when_away === false)
+                  }
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                    settings.video.pause_when_away !== false
+                      ? 'bg-accent-primary'
+                      : 'bg-accent-disabled'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                      settings.video.pause_when_away !== false
+                        ? 'translate-x-[22px]'
+                        : 'translate-x-0.5'
                     }`}
                   />
                 </button>
@@ -1587,12 +1648,57 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                   className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
                     settings.ui?.library_hover_preview !== false
                       ? 'bg-accent-primary'
+                      : 'bg-accent-disabled'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                      settings.ui?.library_hover_preview !== false
+                        ? 'translate-x-[22px]'
+                        : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* Hardware Acceleration */}
+              <div className="flex items-center justify-between">
+                <div className="pr-4">
+                  <div className="block text-sm font-medium text-text-primary">
+                    Hardware acceleration
+                  </div>
+                  <p className="text-xs text-text-muted">
+                    Use the graphics card to show ClipVault and play clips. Turns itself off if the
+                    graphics driver keeps crashing. Applies the next time ClipVault starts.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.ui?.hardware_acceleration !== false}
+                  aria-label="Hardware acceleration"
+                  onClick={() =>
+                    setSettings(prev =>
+                      prev
+                        ? {
+                            ...prev,
+                            ui: {
+                              ...(prev.ui || {}),
+                              hardware_acceleration: !(prev.ui?.hardware_acceleration ?? true),
+                            },
+                          }
+                        : null
+                    )
+                  }
+                  className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
+                    settings.ui?.hardware_acceleration !== false
+                      ? 'bg-accent-primary'
                       : 'bg-background-tertiary'
                   }`}
                 >
                   <span
                     className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                      settings.ui?.library_hover_preview !== false
+                      settings.ui?.hardware_acceleration !== false
                         ? 'translate-x-6'
                         : 'translate-x-1'
                     }`}
@@ -1631,12 +1737,14 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                   className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
                     settings.ui?.show_notifications !== false
                       ? 'bg-accent-primary'
-                      : 'bg-background-tertiary'
+                      : 'bg-accent-disabled'
                   }`}
                 >
                   <span
-                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                      settings.ui?.show_notifications !== false ? 'translate-x-6' : 'translate-x-1'
+                    className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                      settings.ui?.show_notifications !== false
+                        ? 'translate-x-[22px]'
+                        : 'translate-x-0.5'
                     }`}
                   />
                 </button>
@@ -1671,14 +1779,12 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                     )
                   }
                   className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
-                    settings.ui?.play_sound !== false
-                      ? 'bg-accent-primary'
-                      : 'bg-background-tertiary'
+                    settings.ui?.play_sound !== false ? 'bg-accent-primary' : 'bg-accent-disabled'
                   }`}
                 >
                   <span
-                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                      settings.ui?.play_sound !== false ? 'translate-x-6' : 'translate-x-1'
+                    className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                      settings.ui?.play_sound !== false ? 'translate-x-[22px]' : 'translate-x-0.5'
                     }`}
                   />
                 </button>

@@ -6,6 +6,7 @@
 #include <tlhelp32.h>
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 #include <fstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -13,6 +14,7 @@
 #include "json.hpp"
 #include "config.h"
 #include "logger.h"
+#include "paths.h"
 
 namespace clipvault {
 
@@ -81,26 +83,11 @@ bool GameDatabase::load(const std::string& filepath)
 
     LOG_INFO("[GAME_DB] Loading game database from: " + filepath);
 
-    char exe_buf[MAX_PATH]{};
-    std::string exe_dir;
-    if (GetModuleFileNameA(nullptr, exe_buf, MAX_PATH) > 0) {
-        std::string exe_path(exe_buf);
-        const size_t slash = exe_path.find_last_of("\\/");
-        if (slash != std::string::npos) {
-            exe_dir = exe_path.substr(0, slash);
-        }
-    }
-
-    std::vector<std::string> possible_paths = {
+    const std::vector<std::string> possible_paths = {
+        paths::exe_dir() + "\\config\\games_database.json",
         filepath,
-        exe_dir.empty() ? "" : (exe_dir + "\\config\\games_database.json"),
-        "config/games_database.json",
-        "./config/games_database.json",
-        "../config/games_database.json",
         "bin/config/games_database.json",
-        "./bin/config/games_database.json",
-        "resources/bin/config/games_database.json",
-        "./resources/bin/config/games_database.json"
+        "resources/bin/config/games_database.json"
     };
 
     std::ifstream file;
@@ -108,7 +95,7 @@ bool GameDatabase::load(const std::string& filepath)
 
     for (const auto& path : possible_paths) {
         if (path.empty()) continue;
-        file.open(path);
+        file.open(std::filesystem::path(paths::to_wide(path)));
         if (file.is_open()) {
             actual_path = path;
             LOG_INFO("[GAME_DB] Found database at: " + path);
@@ -255,7 +242,7 @@ std::string GameDetector::detect_game_from_foreground()
         process_name, full_path, title_buf, class_buf, is_fs, has_audio);
 }
 
-void GameDetector::poll_active_game(const CaptureWindow& captured_game_window, int buffer_seconds)
+void GameDetector::poll_active_game(const CaptureWindow& captured_game_window, const CaptureWindow& running_game, int buffer_seconds)
 {
     const uint64_t now_ms = GetTickCount64();
     ActiveGameState previous_locked;
@@ -269,41 +256,23 @@ void GameDetector::poll_active_game(const CaptureWindow& captured_game_window, i
     DWORD fg_pid = 0;
     if (fg) GetWindowThreadProcessId(fg, &fg_pid);
 
+    const auto use = [&resolved, fg_pid](const CaptureWindow& window) {
+        resolved.name = window.game;
+        resolved.executable = window.executable;
+        resolved.full_path = window.full_path;
+        resolved.pid = window.process_id;
+        resolved.foreground = (fg_pid == window.process_id);
+    };
+
     // 1. If Game/Hybrid capture is currently attached to a game window, prefer it.
     if (captured_game_window.handle != 0 && !captured_game_window.game.empty() && captured_game_window.process_id != 0) {
-        resolved.name = captured_game_window.game;
-        resolved.executable = captured_game_window.executable;
-        resolved.full_path = captured_game_window.full_path;
-        resolved.pid = captured_game_window.process_id;
-        resolved.foreground = (fg_pid == captured_game_window.process_id);
+        use(captured_game_window);
     }
 
-    // 2. Check foreground window directly (catches games immediately in Monitor mode or when switching games).
-    if (resolved.pid == 0 && fg && fg_pid != 0 && fg_pid != GetCurrentProcessId()) {
-        const std::string fg_path = get_process_full_path_utf8(fg_pid);
-        const std::string fg_exe = !fg_path.empty() ? extract_exe_name(fg_path) : get_process_name_from_window(fg);
-        if (!fg_exe.empty()) {
-            char title_buf[256]{};
-            GetWindowTextA(fg, title_buf, sizeof(title_buf));
-            char class_buf[256]{};
-            GetClassNameA(fg, class_buf, sizeof(class_buf));
-            const bool is_fs = is_window_fullscreen(fg);
-            bool has_audio = false;
-            if (is_fs) {
-                for (const auto& s : enumerate_audio_sessions()) {
-                    if (s.pid == fg_pid && s.active) { has_audio = true; break; }
-                }
-            }
-            const std::string fg_game = GameCatalog::instance().identify_game(
-                fg_exe, fg_path, title_buf, class_buf, is_fs, has_audio);
-            if (!fg_game.empty()) {
-                resolved.name = fg_game;
-                resolved.executable = fg_exe;
-                resolved.full_path = fg_path;
-                resolved.pid = fg_pid;
-                resolved.foreground = true;
-            }
-        }
+    // 2. A game in the foreground (Monitor mode, or when switching games).
+    if (resolved.pid == 0 && running_game.process_id != 0 &&
+        reinterpret_cast<uintptr_t>(fg) == running_game.handle) {
+        use(running_game);
     }
 
     // 3. Alt-Tab persistence: if foreground is NOT a game (e.g. Discord/Chrome),
@@ -316,18 +285,9 @@ void GameDetector::poll_active_game(const CaptureWindow& captured_game_window, i
         }
     }
 
-    // 4. Fallback: check all open windows for a running detected game (handles launched/background games).
-    if (resolved.pid == 0) {
-        CaptureWindow current_stub;
-        current_stub.process_id = previous_locked.pid;
-        const CaptureWindow found = find_game_capture_window(current_stub);
-        if (found.handle != 0 && !found.game.empty()) {
-            resolved.name = found.game;
-            resolved.executable = found.executable;
-            resolved.full_path = found.full_path;
-            resolved.pid = found.process_id;
-            resolved.foreground = (fg_pid == found.process_id);
-        }
+    // 4. Fallback: a running game that is open but not focused.
+    if (resolved.pid == 0 && running_game.process_id != 0) {
+        use(running_game);
     }
 
     // Update locked game & append to rolling timeline.
@@ -491,7 +451,9 @@ std::string GameDetector::sanitize_for_filename(const std::string& game_name)
     }
 
     if (result.length() > 50) {
-        result.resize(50);
+        size_t length = 50;
+        while (length > 0 && (result[length] & 0xC0) == 0x80) --length; // Whole UTF-8 characters only
+        result.resize(length);
     }
 
     return result;

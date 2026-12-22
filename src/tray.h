@@ -7,47 +7,26 @@
 
 namespace clipvault {
 
+// The recorder's hidden window and its tray icon. Everything that has to happen
+// on the main thread arrives here as a window message.
 class SystemTray {
 public:
     static SystemTray& instance();
 
-    bool initialize(HINSTANCE hInstance);
+    // Creates the hidden window. show_icon is false when another process owns the tray.
+    bool initialize(HINSTANCE instance, bool show_icon);
     void shutdown();
 
-    // Run the message loop (blocks until quit)
-    int run();
+    HWND window() const { return window_; }
 
-    // Request exit
-    void quit();
+    // First line of the tooltip and menu, e.g. "Recording League of Legends".
+    void set_status(const std::string& status, bool can_save);
+    void show_notification(const std::string& title, const std::string& message, bool warning = false);
 
-    // Show a balloon notification
-    void show_notification(const std::string& title, const std::string& message);
-
-    // Set callback for menu actions
-    using MenuCallback = std::function<void(int)>;
-    void set_menu_callback(MenuCallback callback) { menu_callback_ = callback; }
-
-    // Set callback for tray icon click (to show main window)
-    using TrayClickCallback = std::function<void()>;
-    void set_tray_click_callback(TrayClickCallback callback) { tray_click_callback_ = callback; }
-
-    // Set callback for "Open" menu item
-    using OpenUICallback = std::function<void()>;
-    void set_open_ui_callback(OpenUICallback callback) { open_ui_callback_ = callback; }
-
-    void set_app_running(bool app_running);
-    bool is_app_running() const { return app_running_; }
-    void rebuild_menu();
-    void hide_icon();
-
-    // Menu item IDs
-    static constexpr int MENU_STATUS_APP = 1;
-    static constexpr int MENU_STATUS_SERVICE = 2;
-    static constexpr int MENU_OPEN = 3;
-    static constexpr int MENU_OPEN_FOLDER = 4;
-    static constexpr int MENU_START_SERVICE = 5;
-    static constexpr int MENU_EXIT_SERVICE = 6;
-    static constexpr int MENU_HIDE_TRAY_ICON = 7;
+    enum class Command { SaveClip, OpenWindow, OpenClipsFolder, Exit };
+    std::function<void(Command)> on_command;
+    // Other messages for the hidden window. Return true when handled.
+    std::function<bool(UINT, WPARAM, LPARAM)> on_message;
 
 private:
     SystemTray() = default;
@@ -56,25 +35,19 @@ private:
     SystemTray(const SystemTray&) = delete;
     SystemTray& operator=(const SystemTray&) = delete;
 
-    static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
-    void handle_tray_message(WPARAM wParam, LPARAM lParam);
-    void show_context_menu();
-    void refresh_app_state();
+    static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
+    LRESULT handle(UINT message, WPARAM wparam, LPARAM lparam);
+    void add_icon();
+    void show_menu();
+    NOTIFYICONDATAW icon_data(UINT flags) const;
 
-    HWND hwnd_ = nullptr;
-    NOTIFYICONDATAA nid_ = {};
-    HMENU menu_ = nullptr;
-    HICON hIcon_ = nullptr;
-    ULONG_PTR gdiplus_token_ = 0;
-    bool initialized_ = false;
+    HWND window_ = nullptr;
+    HICON icon_ = nullptr;
+    UINT taskbar_created_ = 0;
+    bool wants_icon_ = false;
     bool icon_visible_ = false;
-    bool running_ = false;
-    bool app_running_ = false;
-    MenuCallback menu_callback_;
-    TrayClickCallback tray_click_callback_;
-    OpenUICallback open_ui_callback_;
-
-    static constexpr UINT WM_TRAYICON = WM_USER + 1;
+    bool can_save_ = false;
+    std::wstring status_ = L"Starting...";
 };
 
 } // namespace clipvault

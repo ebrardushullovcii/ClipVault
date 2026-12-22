@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, Monitor, Mic, Sparkles, Keyboard } from 'lucide-react'
-import type { AppSettings, AudioDeviceInfo, MonitorInfo } from '../../types/electron'
+import type { AppSettings, AudioDeviceInfo, GpuVendor, MonitorInfo } from '../../types/electron'
 import { getQualityPresetId, qualityPresetIds, qualityPresets } from '../../constants/videoQuality'
+import { hotkeyFromEvent } from '../../utils/hotkey'
+import { encoderChoices } from '../../utils/encoders'
 
 // Fallback only — the actual default comes from main process via initialSettings.output_path
 const DEFAULT_CLIPS_PATH = 'C:\\Videos\\ClipVault'
@@ -84,20 +86,9 @@ const WizardHotkeyInput: React.FC<{
     if (isRecording) {
       e.preventDefault()
       e.stopPropagation()
-      if (['Control', 'Alt', 'Shift', 'Meta', 'Command', 'Option'].includes(e.key)) return
-
-      const modifiers: string[] = []
-      if (e.ctrlKey) modifiers.push('Ctrl')
-      if (e.altKey) modifiers.push('Alt')
-      if (e.shiftKey) modifiers.push('Shift')
-      if (e.metaKey) modifiers.push('Win')
-
-      let key = e.key
-      if (key.length === 1) key = key.toUpperCase()
-      else if (key === 'Escape') key = 'Esc'
-      else if (key === 'Delete') key = 'Del'
-
-      onChange([...modifiers, key].join('+'))
+      const hotkey = hotkeyFromEvent(e)
+      if (!hotkey) return
+      onChange(hotkey)
       setIsRecording(false)
     }
   }
@@ -169,6 +160,7 @@ const normalizeSettings = (value: AppSettings): AppSettings => {
       play_sound: ui.play_sound ?? true,
       start_with_windows: ui.start_with_windows ?? false,
       library_hover_preview: ui.library_hover_preview ?? true,
+      hardware_acceleration: ui.hardware_acceleration ?? true,
       first_run_completed: ui.first_run_completed ?? false,
     },
   }
@@ -209,6 +201,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
   const [stepIndex, setStepIndex] = useState(0)
   const [settings, setSettings] = useState<AppSettings>(() => normalizeSettings(initialSettings))
   const [monitors, setMonitors] = useState<MonitorInfo[]>([])
+  const [gpuVendors, setGpuVendors] = useState<GpuVendor[]>([])
   const [audioOutputs, setAudioOutputs] = useState<AudioDeviceInfo[]>([])
   const [audioInputs, setAudioInputs] = useState<AudioDeviceInfo[]>([])
   const [loadingDevices, setLoadingDevices] = useState(true)
@@ -222,7 +215,8 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
     const loadDevices = async () => {
       setLoadingDevices(true)
       try {
-        const [monitorList, outputDevices, inputDevices] = await Promise.all([
+        const [gpus, monitorList, outputDevices, inputDevices] = await Promise.all([
+          window.electronAPI.getGpuVendors(),
           window.electronAPI.getMonitors(),
           window.electronAPI.getAudioDevices('output'),
           window.electronAPI.getAudioDevices('input'),
@@ -230,6 +224,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
 
         if (!mounted) return
 
+        setGpuVendors(gpus)
         setMonitors(monitorList)
         setAudioOutputs(withDefaultDevice(outputDevices, 'output'))
         setAudioInputs(withDefaultDevice(inputDevices, 'input'))
@@ -260,6 +255,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
         video: {
           ...prev.video,
           monitor: primary.id,
+          monitor_id: primary.device_id ?? '',
         },
       }))
     }
@@ -345,12 +341,13 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
   const playSoundLabelId = 'first-run-play-sound-label'
 
   return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center overflow-y-auto bg-black/70 p-4 pt-20 backdrop-blur-sm">
+    <div className="fixed inset-0 z-[70] flex items-center justify-center overflow-y-auto bg-black/70 p-4 pt-20 [@media(max-height:720px)]:pt-[4.5rem]">
       <div className="window-titlebar absolute inset-x-0 top-0 flex h-14 items-center bg-background-secondary px-6 text-sm text-text-secondary">
         <img src="./brand/wordmark-dark.svg" alt="ClipVault" className="h-8 w-auto" />
       </div>
-      <div className="w-full max-w-4xl rounded-2xl border border-border bg-background-secondary p-8 shadow-2xl">
-        <div className="flex max-h-[calc(100vh-4rem)] flex-col gap-6">
+      <div className="w-full max-w-4xl rounded-2xl border border-border bg-background-secondary p-8 shadow-2xl [@media(max-height:720px)]:p-5">
+        {/* Window height minus title bar, outer padding, border and card padding */}
+        <div className="flex max-h-[calc(100vh-10.25rem)] flex-col gap-6 [@media(max-height:720px)]:max-h-[calc(100vh-8.25rem)] [@media(max-height:720px)]:gap-4">
           <div className="flex items-start justify-between gap-4">
             <div>
               <div className="flex items-center gap-2 text-sm font-semibold uppercase tracking-[0.2em] text-accent-primary">
@@ -360,7 +357,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
               <h1 className="mt-3 text-2xl font-semibold text-text-primary">
                 Let’s get everything ready before your first clip.
               </h1>
-              <p className="mt-2 max-w-xl text-sm text-text-muted">
+              <p className="mt-2 max-w-xl text-sm text-text-muted [@media(max-height:720px)]:hidden">
                 We’ll set a clips folder, pick a capture monitor, and lock in audio and startup
                 defaults. You can change any of this later in Settings.
               </p>
@@ -384,7 +381,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                   <div
                     className={`flex h-9 w-9 items-center justify-center rounded-full border text-sm font-semibold transition-colors ${
                       isActive
-                        ? 'border-accent-primary bg-accent-primary text-white'
+                        ? 'border-accent-primary bg-accent-primary text-background-primary'
                         : isComplete
                           ? 'border-accent-primary/40 bg-accent-primary/20 text-accent-primary'
                           : 'border-border bg-background-tertiary text-text-muted'
@@ -417,7 +414,10 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
             })}
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto rounded-2xl border border-border bg-background-primary p-6">
+          <div
+            key={stepIndex}
+            className="relative min-h-0 flex-1 overflow-y-auto rounded-2xl border border-border bg-background-primary p-6"
+          >
             {stepIndex === 0 && (
               <div className="space-y-6">
                 <div>
@@ -486,7 +486,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                   <div className="space-y-3">
                     <label
                       htmlFor={monitorSelectId}
-                      className="text-sm font-medium text-text-secondary"
+                      className="block text-sm font-medium text-text-secondary"
                     >
                       Monitor
                     </label>
@@ -498,7 +498,13 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                       onChange={event =>
                         setSettings(prev => ({
                           ...prev,
-                          video: { ...prev.video, monitor: Number(event.target.value) },
+                          video: {
+                            ...prev.video,
+                            monitor: Number(event.target.value),
+                            monitor_id:
+                              monitors.find(m => m.id === Number(event.target.value))?.device_id ??
+                              '',
+                          },
                         }))
                       }
                     >
@@ -561,9 +567,6 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                               <div className="font-semibold text-text-primary">{preset.label}</div>
                               <div className="text-xs text-text-muted">{preset.description}</div>
                             </div>
-                            <div className="text-xs font-semibold text-text-muted">
-                              RAM + storage
-                            </div>
                           </label>
                         )
                       })}
@@ -619,13 +622,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                       role="radiogroup"
                       aria-labelledby="encoder-label"
                     >
-                      {(
-                        [
-                          { value: 'auto', label: 'Auto' },
-                          { value: 'nvenc', label: 'NVENC (GPU)' },
-                          { value: 'x264', label: 'x264 (CPU)' },
-                        ] as const
-                      ).map(enc => {
+                      {encoderChoices(gpuVendors, settings.video.encoder).map(enc => {
                         const isActive = settings.video.encoder === enc.value
                         return (
                           <label
@@ -654,8 +651,8 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                       })}
                     </div>
                     <p className="text-xs text-text-muted">
-                      Auto uses the dedicated NVIDIA video encoder when available, keeping CPU use
-                      low. x264 records on the CPU instead.
+                      Auto uses your graphics card&apos;s video encoder when it has one, keeping CPU
+                      use low. x264 records on the CPU instead.
                     </p>
                   </div>
                 </div>
@@ -742,7 +739,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                           }
                           className="peer sr-only"
                         />
-                        <div className="relative h-6 w-11 rounded-full bg-background-tertiary after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px]" />
+                        <div className="relative h-6 w-11 rounded-full bg-accent-disabled after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px]" />
                       </label>
                     </div>
                     <select
@@ -790,7 +787,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                           }
                           className="peer sr-only"
                         />
-                        <div className="relative h-6 w-11 rounded-full bg-background-tertiary after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px]" />
+                        <div className="relative h-6 w-11 rounded-full bg-accent-disabled after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px]" />
                       </label>
                     </div>
                     <select
@@ -907,7 +904,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                         }
                         className="peer sr-only"
                       />
-                      <div className="relative h-6 w-11 rounded-full bg-background-tertiary after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px]" />
+                      <div className="relative h-6 w-11 rounded-full bg-accent-disabled after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px]" />
                     </label>
                   </div>
 
@@ -936,7 +933,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                         }
                         className="peer sr-only"
                       />
-                      <div className="relative h-6 w-11 rounded-full bg-background-tertiary after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px]" />
+                      <div className="relative h-6 w-11 rounded-full bg-accent-disabled after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px]" />
                     </label>
                   </div>
 
@@ -965,7 +962,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                         }
                         className="peer sr-only"
                       />
-                      <div className="relative h-6 w-11 rounded-full bg-background-tertiary after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px]" />
+                      <div className="relative h-6 w-11 rounded-full bg-accent-disabled after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px]" />
                     </label>
                   </div>
 
@@ -994,7 +991,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                         }
                         className="peer sr-only"
                       />
-                      <div className="relative h-6 w-11 rounded-full bg-background-tertiary after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px]" />
+                      <div className="relative h-6 w-11 rounded-full bg-accent-disabled after:absolute after:left-[2px] after:top-[2px] after:h-5 after:w-5 after:rounded-full after:bg-white after:transition-all peer-checked:bg-accent-primary peer-checked:after:left-[22px]" />
                     </label>
                   </div>
                 </div>
@@ -1027,7 +1024,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                 type="button"
                 onClick={handleNext}
                 disabled={!canContinue}
-                className="rounded-lg bg-accent-primary px-6 py-2 text-sm font-semibold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+                className="rounded-lg bg-accent-primary px-6 py-2 text-sm font-semibold text-background-primary transition-colors hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {stepIndex === steps.length - 1 ? 'Finish Setup' : 'Continue'}
               </button>

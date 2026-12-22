@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 #include <cstdint>
 
 // Forward declarations for OBS types (must be in global namespace)
@@ -64,6 +65,8 @@ namespace obs_api {
     void render_main_texture();
 
     // Encoder functions
+    std::vector<std::string> registered_encoders();
+    uint32_t graphics_vendor_id(); // PCI vendor of the GPU OBS renders on, 0 if unknown
     obs_encoder_t* video_encoder_create(const char* id, const char* name, obs_data_t* settings, obs_data_t* hotkey_data);
     obs_encoder_t* audio_encoder_create(const char* id, const char* name, obs_data_t* settings, size_t mixer_idx, obs_data_t* hotkey_data);
     void encoder_release(obs_encoder_t* encoder);
@@ -87,6 +90,7 @@ namespace obs_api {
     void output_set_mixers(obs_output_t* output, uint32_t mixers);
     bool output_start(obs_output_t* output);
     void output_stop(obs_output_t* output);
+    void output_force_stop(obs_output_t* output);
     bool output_active(obs_output_t* output);
     bool output_pause(obs_output_t* output, bool pause);
     int output_get_total_frames(obs_output_t* output);
@@ -94,17 +98,12 @@ namespace obs_api {
     signal_handler_t* output_get_signal_handler(obs_output_t* output);
     void signal_handler_connect(signal_handler_t* handler, const char* signal, void (*callback)(void*, calldata_t*), void* data);
 
-    // Replay buffer specific
-    void output_signal(obs_output_t* output, const char* signal);
-    const char* calldata_string(calldata_t* data, const char* name);
+    // Replay buffer
     const char* output_get_last_error(obs_output_t* output);
-    const char* output_get_last_replay(obs_output_t* output);
-    
-    // Procedure handler (for replay buffer save)
-    proc_handler_t* output_get_proc_handler(obs_output_t* output);
-    void calldata_init(calldata_t* data);
-    void calldata_free(calldata_t* data);
-    bool proc_handler_call(proc_handler_t* handler, const char* name, calldata_t* data);
+    bool replay_save(obs_output_t* output);
+    // File of the last save, or empty while one is still being written.
+    std::string replay_last_path(obs_output_t* output);
+    void replay_set_directory(obs_output_t* output, const std::string& directory);
 
     // Diagnostic functions
     bool output_can_begin_data_capture(obs_output_t* output, uint32_t flags);
@@ -127,6 +126,10 @@ namespace obs_api {
     obs_source_t* scene_get_source(const obs_scene_t* scene);
     obs_sceneitem_t* scene_add(obs_scene_t* scene, obs_source_t* source);
     void scene_fit_item(obs_sceneitem_t* item, uint32_t width, uint32_t height);
+    void scene_item_set_visible(obs_sceneitem_t* item, bool visible);
+    // Smooth scaling for sources that do not match the recording size.
+    void scene_item_set_scaled(obs_sceneitem_t* item, bool scaled);
+    void scene_item_remove(obs_sceneitem_t* item);
 }
 
 class OBSCore {

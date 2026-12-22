@@ -442,9 +442,9 @@ std::string resolve_hint_path(const char* hint)
     std::string s(hint);
     auto replace_prefix = [&](const std::string& token, int csidl) -> bool {
         if (s.rfind(token, 0) == 0) {
-            char buf[MAX_PATH]{};
-            if (SUCCEEDED(SHGetFolderPathA(nullptr, csidl, nullptr, 0, buf))) {
-                s = std::string(buf) + s.substr(token.size());
+            wchar_t buf[MAX_PATH]{};
+            if (SUCCEEDED(SHGetFolderPathW(nullptr, csidl, nullptr, 0, buf))) {
+                s = wide_to_utf8(buf) + s.substr(token.size());
                 return true;
             }
         }
@@ -1122,6 +1122,16 @@ std::string GameCatalog::identify_game(
     return {};
 }
 
+bool GameCatalog::is_game_when_fullscreen_with_sound(
+    const std::string& exe_name,
+    const std::string& full_path) const
+{
+    const std::string exe_lower = to_lower_ascii(exe_name);
+    return !is_excluded_from_game_detection(exe_name, full_path) &&
+        !check_engine_or_graphics_heuristic(exe_lower, full_path, false, false) &&
+        check_engine_or_graphics_heuristic(exe_lower, full_path, true, true);
+}
+
 std::string GameCatalog::friendly_app_name(
     const std::string& exe_name,
     const std::string& full_path) const
@@ -1216,8 +1226,8 @@ LocalInstalledScan scan_local_installed_apps(
 
     // 2. Microsoft Store / MSIX aliases in %LOCALAPPDATA%\Microsoft\WindowsApps
     {
-        char local_buf[MAX_PATH]{};
-        if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, local_buf))) {
+        wchar_t local_buf[MAX_PATH]{};
+        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, local_buf))) {
             std::error_code ec;
             const std::filesystem::path winapps = std::filesystem::path(local_buf) / "Microsoft" / "WindowsApps";
             if (std::filesystem::exists(winapps, ec)) {

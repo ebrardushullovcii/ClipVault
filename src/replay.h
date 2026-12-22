@@ -3,7 +3,6 @@
 #include <string>
 #include <vector>
 #include <functional>
-#include <thread>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -27,11 +26,19 @@ public:
     // Start/stop the replay buffer
     bool start();
     void stop();
+    // Stops at once and forgets what was recorded.
+    void discard();
 
     // Save the current buffer to file
     bool save_clip();
+    // Pausing keeps what is already in the buffer. Fails while a save is starting,
+    // and resuming fails right after pausing; just try again a moment later.
     bool set_capture_paused(bool paused);
-    bool switch_hybrid_capture(const struct CaptureWindow& window);
+    bool is_paused() const { return capture_paused_; }
+    // Call regularly: notices failed saves and a stuck encoder, and logs performance.
+    void maintain();
+    // Lets a save that is still being written finish.
+    void wait_for_save(uint32_t timeout_ms);
 
     // Set the current game for the next save operation (thread-safe)
     void set_current_game(const std::string& game_name) {
@@ -52,16 +59,13 @@ public:
     const std::string& last_error() const { return last_error_; }
     const std::string& last_saved_file() const { return last_saved_file_; }
 
-    // Callback for when save completes
+    // Callback for when a save completes or fails. Can run on an OBS thread.
     using SaveCallback = std::function<void(const std::string& path, bool success)>;
     void set_save_callback(SaveCallback callback) { save_callback_ = callback; }
 
     // Acknowledge an accepted request without waiting for MP4 finalization.
     using SaveAcceptedCallback = std::function<void()>;
     void set_save_accepted_callback(SaveAcceptedCallback callback) { save_accepted_callback_ = callback; }
-
-    // Debug: log pipeline statistics
-    void log_pipeline_stats();
 
 private:
     enum class LifecycleState {
@@ -87,6 +91,7 @@ private:
     std::atomic<bool> save_pending_{false};
     std::string last_error_;
     bool capture_paused_ = false;
+    uint64_t paused_at_ = 0;
     std::string last_saved_file_;
     std::string current_game_;  // Game name for next save operation (protected by mutex)
     std::vector<ClipAudioTrackSnapshot> pending_audio_tracks_; // Snapshot taken on save_clip()
@@ -94,17 +99,15 @@ private:
     SaveCallback save_callback_;
     SaveAcceptedCallback save_accepted_callback_;
 
-    // Render thread (for periodic health checks - OBS handles frame production)
-    std::thread render_thread_;
-    std::atomic<bool> render_thread_running_{false};
-    std::mutex health_check_mutex_;
-    std::condition_variable health_check_cv_;
-
     // Performance metrics
-    std::atomic<uint64_t> health_check_count_{0};
-    std::atomic<uint64_t> last_stats_time_{0};
-    std::atomic<uint64_t> save_start_time_{0};
+    uint64_t next_stats_ = 0;
     std::atomic<uint64_t> save_start_tick_{0};
+    uint64_t save_stalled_since_ = 0;
+    uint64_t next_encoder_check_ = 0;
+    uint32_t encoded_frames_ = 0;
+    int encoder_checks_without_frames_ = 0;
+    std::atomic<uint64_t> started_at_{0};
+    std::atomic<int> quick_failures_{0};
 
     struct PerformanceSnapshot {
         uint64_t tick_ms = 0;
@@ -119,14 +122,11 @@ private:
 
     PerformanceSnapshot previous_performance_snapshot_{};
 
-    // Start/stop render thread
-    void start_render_thread();
-    void stop_render_thread();
-    void render_thread_loop();
-
     // Performance logging
     PerformanceSnapshot capture_performance_snapshot() const;
+    void restart_performance_log();
     void log_performance_stats();
+    void finish_save(const std::string& path);
 
     // Lifecycle helpers
     LifecycleState lifecycle_state() const;

@@ -1,15 +1,5 @@
 import React, { useEffect, useRef, useState, memo } from 'react'
-import {
-  Play,
-  Clock,
-  HardDrive,
-  Film,
-  Maximize,
-  Gamepad2,
-  Plus,
-  CheckSquare,
-  Square,
-} from 'lucide-react'
+import { Play, Clock, HardDrive, Film, Maximize, Gamepad2, Plus, Star, Check } from 'lucide-react'
 import type { VideoMetadata } from '../../hooks/useVideoMetadata'
 import type { ClipInfo } from '../../types/electron'
 import { releaseVideo } from '../../utils/media'
@@ -38,6 +28,13 @@ interface ClipCardProps {
   isPreviewActive?: boolean
   onPreviewStart?: (clipId: string) => void
   onPreviewStop?: (clipId: string) => void
+}
+
+// Named after the closest standard size, so 2560x1080 is 1080p and 3440x1440 is 1440p.
+const resolutionLabel = (width: number, height: number): string => {
+  if (width <= 0 || height <= 0) return 'Unknown'
+  const lines = Math.min(width, height)
+  return lines >= 2160 ? '4K' : `${lines}p`
 }
 
 export const ClipCard: React.FC<ClipCardProps> = memo(
@@ -89,9 +86,10 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
             // Trigger if:
             // 1. Element is intersecting
             // 2. Haven't exceeded max retries
-            // 3. Either hasn't attempted yet, or thumbnail is still missing (retry)
+            // 3. Either hasn't attempted yet, or something is still missing (retry). The thumbnail
+            //    can arrive first and cancel the timer that was going to load the metadata too.
             if (entry.isIntersecting && retryCountRef.current < maxRetries) {
-              const shouldRetry = hasAttemptedRef.current && !thumbnailUrl
+              const shouldRetry = hasAttemptedRef.current && (!thumbnailUrl || !metadata)
 
               if (!hasAttemptedRef.current || shouldRetry) {
                 setIsVisible(true)
@@ -240,14 +238,18 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
             type="button"
             onClick={handleToggleSelect}
             aria-label={selectionLabel}
-            className={`absolute right-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-md border border-border bg-black/60 text-white transition-opacity ${
+            className={`absolute right-2 top-2 z-10 flex h-6 w-6 items-center justify-center rounded-md border-2 transition-opacity ${
+              isSelected
+                ? 'border-accent-primary bg-accent-primary text-background-primary'
+                : 'border-white/70 bg-black/60 text-transparent hover:border-white'
+            } ${
               showSelection || isSelected
                 ? 'pointer-events-auto opacity-100'
                 : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100'
             }`}
             title={selectionLabel}
           >
-            {isSelected ? <CheckSquare className="h-4 w-4" /> : <Square className="h-4 w-4" />}
+            <Check className="h-4 w-4" strokeWidth={3} />
           </button>
 
           {/* Thumbnail image or placeholder */}
@@ -294,16 +296,20 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
             />
           )}
 
-          {/* Play overlay on hover */}
-          <div
-            className={`absolute inset-0 flex items-center justify-center bg-black/50 transition-opacity ${
-              isPreviewActive && isPreviewReady ? 'opacity-0' : 'opacity-0 group-hover:opacity-100'
-            }`}
-          >
-            <div className="flex h-12 w-12 items-center justify-center rounded-full bg-accent-primary">
-              <Play className="ml-1 h-6 w-6 text-background-primary" />
+          {/* Play overlay on hover. Hidden while selecting, when a click picks the clip instead. */}
+          {!showSelection && (
+            <div
+              className={`absolute inset-0 flex items-center justify-center bg-black/50 transition-opacity ${
+                isPreviewActive && isPreviewReady
+                  ? 'opacity-0'
+                  : 'opacity-0 group-hover:opacity-100'
+              }`}
+            >
+              <div className="flex h-12 w-12 items-center justify-center rounded-full bg-accent-primary">
+                <Play className="ml-1 h-6 w-6 text-background-primary" />
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Duration badge */}
           <div className="absolute bottom-2 right-2 rounded bg-black/70 px-2 py-1 text-xs font-medium text-white">
@@ -314,24 +320,27 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
           {metadata && (
             <div className="absolute left-2 top-2 flex items-center gap-1 rounded bg-black/70 px-2 py-1 text-xs font-medium text-white">
               <Maximize className="h-3 w-3" />
-              {metadata.width > 0 && metadata.height > 0
-                ? metadata.width >= 1920
-                  ? '1080p'
-                  : `${metadata.height}p`
-                : 'Unknown'}
+              {resolutionLabel(metadata.width, metadata.height)}
             </div>
           )}
         </div>
 
         {/* Info */}
         <div className={`${isGrid ? 'p-4' : 'flex-1'}`}>
-          <h3
-            className={`truncate font-medium text-text-primary ${
-              isGrid ? 'mb-2 text-sm' : 'mb-1 text-base'
-            }`}
-          >
-            {clip.filename.replace('.mp4', '')}
-          </h3>
+          <div className={`flex items-center gap-2 ${isGrid ? 'mb-2' : 'mb-1'}`}>
+            <h3
+              className={`min-w-0 truncate font-medium text-text-primary ${
+                isGrid ? 'flex-1 text-sm' : 'text-base'
+              }`}
+            >
+              {clip.filename.replace('.mp4', '')}
+            </h3>
+            {clip.metadata?.favorite && (
+              <span role="img" aria-label="Favorite" title="Favorite" className="shrink-0">
+                <Star className="h-4 w-4 text-yellow-500" fill="currentColor" />
+              </span>
+            )}
+          </div>
 
           <div
             className={`flex items-center gap-3 text-xs text-text-muted ${isGrid ? '' : 'gap-6'}`}
@@ -352,8 +361,8 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
             )}
           </div>
 
-          {/* Game tag - always visible */}
-          <div className="mt-2">
+          {/* Game and tags share one row so cards in a row keep the same height */}
+          <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
             {clip.metadata?.game ? (
               <button
                 onClick={handleGameClick}
@@ -373,28 +382,16 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
                 Game
               </button>
             )}
+            {clip.metadata?.tags?.map((tag, index) => (
+              <span
+                key={index}
+                title={tag}
+                className="max-w-[10rem] truncate rounded bg-accent-primary/10 px-2 py-1 text-xs text-accent-primary"
+              >
+                {tag}
+              </span>
+            ))}
           </div>
-
-          {/* Tags (if any in metadata) */}
-          {clip.metadata?.tags && clip.metadata.tags.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1">
-              {clip.metadata.tags.map((tag, index) => (
-                <span
-                  key={index}
-                  className="rounded bg-accent-primary/10 px-2 py-1 text-xs text-accent-primary"
-                >
-                  {tag}
-                </span>
-              ))}
-            </div>
-          )}
-
-          {/* Favorite indicator */}
-          {clip.metadata?.favorite && (
-            <div className="mt-2">
-              <span className="text-xs text-yellow-500">★ Favorite</span>
-            </div>
-          )}
         </div>
       </div>
     )

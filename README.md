@@ -13,14 +13,14 @@ _The clip library groups recordings by game and opens them in the editor._
 - Always-on replay buffer while the app is running.
 - Separate desktop and microphone audio tracks.
 - Anti-cheat-friendly monitor capture by default.
-- NVENC hardware encoding with x264 fallback.
+- Hardware encoding on NVIDIA (NVENC), AMD (AMF) and Intel (Quick Sync), with a light x264 fallback.
 - Clip library, trimming, audio controls, tagging, favorites, and export tools.
 - Portable and installer builds for Windows.
 
 ## Requirements
 
 - Windows 10/11.
-- NVIDIA GPU for NVENC, or CPU encoding through x264 fallback.
+- An NVIDIA, AMD or Intel graphics card with a video encoder, or CPU encoding through the x264 fallback. AMD and Intel support is new in 2.1.0 and has not been tried on real cards yet.
 - Enough free disk space for local MP4 clips.
 
 ## Quick start
@@ -57,6 +57,8 @@ npm run package:portable
 ```
 
 Useful scripts are defined in `package.json` and `ui/package.json`.
+
+`ui/build/runtimeManifest.cjs` lists every file that ships in the recorder folder. The build downloads the pinned FFmpeg release named there, copies the Microsoft Visual C++ runtime from the build PC after checking its signature, and fails if the packaged folder needs a DLL that a clean Windows 10 PC would not have. Notices for bundled software are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 ## Checks
 

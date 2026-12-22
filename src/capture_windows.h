@@ -23,8 +23,13 @@ struct CaptureWindow {
 std::vector<CaptureWindow> list_capture_windows();
 // Prefer the foreground game, retain the current game across alt-tab, then
 // choose an open game. Fullscreen alone never makes a browser/app a game.
-CaptureWindow select_game_capture_window(const std::vector<CaptureWindow>& windows,
-    const CaptureWindow& current, uintptr_t foreground);
-CaptureWindow find_game_capture_window(const CaptureWindow& current);
+// Called every second, so it remembers what each window belongs to instead of
+// opening every process again. Call from one thread.
+// keep_minimized: stay with the current game while it is minimized.
+CaptureWindow find_game_capture_window(const CaptureWindow& current, bool keep_minimized = true);
+
+// The open window matching an id from list_capture_windows(). Titles change, so
+// the only window of that program and kind matches as well.
+CaptureWindow find_selected_window(const std::string& id);
 
 } // namespace clipvault

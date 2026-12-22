@@ -8,6 +8,7 @@ export interface VideoMetadata {
   format: string
   videoCodec: string
   audioTracks: number
+  audioCodecs?: string[]
 }
 
 export interface AudioTrackState {
@@ -71,6 +72,8 @@ export interface ClipInfo {
   createdAt: string
   modifiedAt: string
   metadata: ClipMetadata | null
+  // What ffprobe found earlier, while the file is unchanged since.
+  video?: VideoMetadata
 }
 
 export interface AudioTrackUrls {
@@ -116,6 +119,9 @@ export interface AudioAppsDiscoveryResult {
 // Editor state for persistence (saved in clips-metadata folder)
 export type EditorState = ClipMetadata
 
+export type GpuVendor = 'nvidia' | 'amd' | 'intel'
+export type VideoEncoder = 'auto' | 'nvenc' | 'amf' | 'qsv' | 'x264'
+
 export interface AppSettings {
   output_path: string
   buffer_seconds: number
@@ -123,7 +129,7 @@ export interface AppSettings {
     width: number
     height: number
     fps: number
-    encoder: 'auto' | 'nvenc' | 'x264'
+    encoder: VideoEncoder
     codec: 'h264' | 'av1'
     adaptive_quantization: boolean
     quality: number
@@ -133,6 +139,8 @@ export interface AppSettings {
     capture_window: string
     capture_cursor: boolean
     monitor: number
+    monitor_id?: string
+    pause_when_away?: boolean
   }
   audio: {
     sample_rate: number
@@ -166,6 +174,7 @@ export interface AppSettings {
     minimize_to_tray?: boolean
     start_with_windows?: boolean
     library_hover_preview?: boolean
+    hardware_acceleration?: boolean
     first_run_completed?: boolean
   }
   launcher?: {
@@ -226,6 +235,7 @@ export interface ExportParams {
 export interface ExportResult {
   success: boolean
   filePath?: string
+  notice?: string // Shown to the user, e.g. when another codec had to be used
   error?: string
 }
 
@@ -257,8 +267,15 @@ export interface EditorAPI {
   loadState: (clipId: string) => Promise<EditorState | null>
 }
 
+export interface RecorderStatusInfo {
+  running: boolean
+  recording: boolean
+  text: string
+}
+
 export interface MonitorInfo {
   id: number
+  device_id?: string
   name: string
   width: number
   height: number
@@ -280,12 +297,15 @@ export interface ElectronAPI {
     settings: AppSettings
   ) => Promise<{ success: boolean; restarted?: boolean; restartRequired?: boolean; error?: string }>
   restartBackend: () => Promise<{ success: boolean; restarted?: boolean }>
+  getRecorderStatus: () => Promise<RecorderStatusInfo>
   getMonitors: () => Promise<MonitorInfo[]>
+  getGpuVendors: () => Promise<GpuVendor[]>
   getCaptureWindows: () => Promise<CaptureWindowInfo[]>
   getAudioDevices: (type: 'output' | 'input') => Promise<AudioDeviceInfo[]>
   getAudioApps: () => Promise<AudioAppsDiscoveryResult>
   setStartup: (enabled: boolean) => Promise<{ success: boolean; error?: string }>
   getClipsList: () => Promise<ClipInfo[]>
+  getClipPaths: () => Promise<string[]>
   getClip: (clipId: string) => Promise<ClipInfo | null>
   saveClipMetadata: (clipId: string, metadata: ClipMetadata) => Promise<boolean>
   getClipMetadata: (clipId: string) => Promise<ClipMetadata | null>

@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-22
+
+### Added
+
+- **AMD and Intel graphics cards:** record with their video encoder (AMF, Quick Sync) in H.264 and AV1 instead of falling back to the CPU. Exports use them too. AV1 exports work on every PC: graphics cards without AV1 encode it on the CPU, which takes longer. This has not been tried on real AMD or Intel cards yet; if an encoder cannot start, ClipVault records with the CPU as before.
+- **Recording status:** the window shows what is being recorded, or that nothing is, with a button to start again.
+- **Pause while you're away:** recording rests when the PC is locked, the display is off, or nothing was touched, played or heard for five minutes. The last minutes are kept and recording continues the moment you are back. Can be turned off in Settings.
+- Any key or combination works as the save hotkey, including the numpad. Until now only F8, F9 and F10 did.
+- Save Clip in the tray menu, for games that keep the hotkey from ClipVault. A notice says so when a game runs as administrator.
+- Thumbnails are made when a clip is saved, also while the window is closed.
+- A hardware acceleration setting for the window. It turns itself off when the graphics driver keeps crashing.
+- Licence notices for every bundled component are installed in `resources/licenses`.
+
+### Changed
+
+- **The recorder needs about a third of the CPU:** 5% of one core on the desktop instead of 18%, and 9% instead of 28% in a game (1080p60 AV1 on a Ryzen 5 5500). It starts in under a second instead of almost four.
+- **Closing the window frees its memory.** Its processes end after a minute and the recorder, with its own tray icon, is all that keeps running.
+- **Game clips hold 60 different pictures per second** on high refresh rate displays. Windows delivered only about 48 at 144 Hz.
+- Starting, closing or switching away from a game no longer interrupts recording. Every switch used to lose up to 2 seconds.
+- The window uses the graphics card again: scrolling the library and playing AV1 clips take a fraction of the CPU, hover previews work for AV1 clips, and clips open faster.
+- CPU recording (x264) needs about one core for 1080p60 instead of up to six, and no longer drops frames. Files are larger.
+- Encoder settings list the encoders this PC has. Choosing one now means "try this first", so an encoder that cannot start no longer stops recording.
+- Exports decode on the graphics card, run below other programs, and use at most half of the CPU.
+- The installer shrank from 251 MB to 190 MB and the installed app from 919 MB to 690 MB. FFmpeg is one shared build instead of two static programs, and OBS files the recorder never loaded are no longer shipped.
+- The recorder no longer contacts obsproject.com when it starts, and none of OBS's game-capture hook files are shipped.
+- Recorder logs and crash reports are in `%LOCALAPPDATA%\ClipVault\logs`.
+- Library: clearer selection, result messages and empty states, a refresh that keeps your place, readable small text, and one look for switches and lists. The selection bar and the setup wizard fit small windows.
+- Builds download a pinned FFmpeg release and check its SHA-256 instead of copying whichever `ffmpeg` is on PATH. The OBS download is checksum-pinned too.
+- Packaging fails when a shipped program needs a DLL that is neither shipped nor part of Windows 10, or when the recorder folder differs from `ui/build/runtimeManifest.cjs`.
+
+### Fixed
+
+- **Keyboard delay:** key presses in every program could arrive up to 50 ms late, once a second.
+- **The recorder starts again after a crash or hang**, with a report next to its log. If the graphics driver keeps failing it records with the CPU instead.
+- The recorder starts on PCs that lack the Microsoft Visual C++ runtime or have an outdated copy, and when the Windows user name or a folder contains letters outside the English alphabet.
+- Displays larger than the recording resolution are recorded whole. Only their top left corner was.
+- A clip is kept when the clips drive is unavailable or full: it is saved to the Videos folder and a notice says so. One failed save no longer blocks all later ones.
+- Pressing the save key while a game opens or closes saves the clip.
+- Alt-tabbing out of games no longer uses up video memory each time.
+- Putting the PC to sleep no longer leaves hours of frozen picture to encode after waking up.
+- A rare crash of the NVIDIA encoder when recording stopped or restarted.
+- Exporting a long clip to a small size, such as two minutes to 10 MB, no longer fails. When the encoder cannot compress it enough, the export steps down the resolution or frame rate and says so. A failed export now says why.
+- H.264 was invisible in the bulk compression list, and 1440p and 4K clips were labelled 1080p.
+- Settings survive a power cut while they are being saved, and new installations no longer save clips into OneDrive.
+- Updating works while only the recorder is running.
+
 ## [2.0.1] - 2026-12-20
 
 ### Changed

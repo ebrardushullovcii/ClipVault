@@ -33,8 +33,12 @@ mkdirSync(bin, { recursive: true })
 for (const file of ['64x64.png', 'icon.ico', 'tray.ico']) {
   copyFileSync(join(unpacked, 'resources', file), join(resources, file))
 }
-for (const exe of ['ffmpeg.exe', 'ffprobe.exe']) {
-  linkSync(join(unpacked, 'resources', 'bin', exe), join(bin, exe))
+// ffmpeg.exe and ffprobe.exe run on shared DLLs; take the whole tool set.
+const ffmpegFiles = require('./build/runtimeManifest.cjs')
+  .files.filter(file => file.source === 'ffmpeg')
+  .map(file => file.to)
+for (const file of ffmpegFiles) {
+  linkSync(join(unpacked, 'resources', 'bin', file), join(bin, file))
 }
 cpSync(join(unpacked, 'resources', 'bin', 'config'), join(bin, 'config'), { recursive: true })
 copyFileSync(join(here, 'fake-backend', 'ClipVault.exe'), join(bin, 'ClipVault.exe'))

@@ -16,12 +16,20 @@ import {
   Heart,
   Download,
   CheckSquare,
+  ChevronDown,
+  CheckCircle,
+  AlertTriangle,
+  Film,
+  SearchX,
+  Star,
+  type LucideIcon,
 } from 'lucide-react'
 import { ClipCard } from './ClipCard'
 import { GameTagEditor } from '../GameTagEditor'
 import { useThumbnails } from '../../hooks/useThumbnails'
 import { useVideoMetadata, type VideoMetadata } from '../../hooks/useVideoMetadata'
 import { useLibraryState } from '../../hooks/useLibraryState'
+import { clipVideoUrl } from '../../utils/media'
 import type {
   ClipInfo,
   ClipMetadata,
@@ -43,12 +51,13 @@ export interface LibraryProps {
   hoverPreviewEnabled?: boolean
   isActive?: boolean
   exportDefaults?: ExportDefaults
+  saveHotkey?: string
 }
 
 // Constants for virtualization
 const DEFAULT_LIBRARY_WIDTH = 1200
 const LIBRARY_HORIZONTAL_PADDING = 48
-const GRID_CARD_INFO_HEIGHT = 96
+const GRID_CARD_INFO_HEIGHT = 112
 const LIST_CARD_HEIGHT = 140
 const GRID_GAP = 16
 const LIST_GAP = 16
@@ -85,6 +94,38 @@ const findRowForOffset = (rowOffsets: number[], offset: number): number => {
   return Math.min(Math.max(low, 0), rowOffsets.length - 2)
 }
 
+const formatFileSize = (bytes: number): string => {
+  if (bytes === 0) return '0 Bytes'
+  const k = 1024
+  const sizes = ['Bytes', 'KB', 'MB', 'GB']
+  const i = Math.floor(Math.log(bytes) / Math.log(k))
+  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`
+}
+
+// Building a date formatter is slow, and every card needs one while scrolling.
+const cardDateFormat = new Intl.DateTimeFormat('en-US', {
+  month: 'short',
+  day: 'numeric',
+  year: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  hour12: true,
+})
+const formatDate = (dateString: string): string => cardDateFormat.format(new Date(dateString))
+
+// Parse date from filename like "2026-02-04_21-33-19.mp4", fallback to createdAt
+const getClipDate = (clip: ClipInfo): number => {
+  const match = clip.filename.match(/^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})/)
+  if (match) {
+    const [, y, mo, d, h, mi, s] = match
+    const parsed = new Date(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s))
+    if (!isNaN(parsed.getTime())) {
+      return parsed.getTime()
+    }
+  }
+  return new Date(clip.createdAt).getTime()
+}
+
 const resolveAudioEnabled = (track?: AudioTrackSetting): boolean => {
   if (typeof track === 'boolean') return track
   return track?.enabled ?? true
@@ -95,6 +136,29 @@ const resolveAudioVolume = (track?: AudioTrackSetting): number => {
   return track?.muted ? 0 : (track?.volume ?? 0.7)
 }
 
+const EmptyState: React.FC<{
+  icon: LucideIcon
+  title: string
+  tone?: 'neutral' | 'error'
+  children: React.ReactNode
+}> = ({ icon: Icon, title, tone = 'neutral', children }) => (
+  <div className="flex h-full items-center justify-center">
+    <div className="flex max-w-md flex-col items-center text-center text-sm text-text-secondary">
+      <span
+        className={`mb-4 grid h-14 w-14 place-items-center rounded-2xl ${
+          tone === 'error'
+            ? 'bg-red-500/10 text-red-400'
+            : 'bg-accent-primary/10 text-accent-primary'
+        }`}
+      >
+        <Icon className="h-7 w-7" />
+      </span>
+      <h3 className="mb-1.5 text-lg font-semibold text-text-primary">{title}</h3>
+      {children}
+    </div>
+  </div>
+)
+
 export const Library: React.FC<LibraryProps> = ({
   onOpenEditor,
   onRegisterUpdate,
@@ -102,6 +166,7 @@ export const Library: React.FC<LibraryProps> = ({
   hoverPreviewEnabled = true,
   isActive = true,
   exportDefaults,
+  saveHotkey,
 }) => {
   const defaultExportCodec = exportDefaults?.codec ?? 'av1'
   const defaultExportTargetSizeMB = exportDefaults?.targetSizeMB ?? 10
@@ -137,6 +202,9 @@ export const Library: React.FC<LibraryProps> = ({
   const [bulkExportResolution, setBulkExportResolution] = useState(defaultExportResolution)
   const [showExportSizeDropdown, setShowExportSizeDropdown] = useState(false)
   const [hoverPreviewClipId, setHoverPreviewClipId] = useState<string | null>(null)
+  const hasLoadedRef = useRef(false)
+  const clipsRef = useRef(clips)
+  clipsRef.current = clips
   const bulkExportAbortRef = useRef(false)
   const hoverPreviewTimerRef = useRef<NodeJS.Timeout | null>(null)
   const pendingHoverPreviewClipIdRef = useRef<string | null>(null)
@@ -144,6 +212,7 @@ export const Library: React.FC<LibraryProps> = ({
   const bulkMessageTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const rowResizeObserversRef = useRef<Map<number, ResizeObserver>>(new Map())
   const rowNodesRef = useRef<Map<number, HTMLDivElement>>(new Map())
+  const rowOffsetsRef = useRef<number[]>([])
   const rowRefCallbacksRef = useRef<Map<number, (node: HTMLDivElement | null) => void>>(new Map())
   const [showGameModal, setShowGameModal] = useState(false)
   const [bulkGameMode, setBulkGameMode] = useState<'add' | 'remove'>('add')
@@ -176,7 +245,7 @@ export const Library: React.FC<LibraryProps> = ({
   } = useLibraryState()
 
   const { thumbnails, generateThumbnail } = useThumbnails()
-  const { metadata, fetchMetadata } = useVideoMetadata()
+  const { metadata, fetchMetadata, seedMetadata } = useVideoMetadata()
 
   const getClipMetadataOrFallback = useCallback(
     (clip: ClipInfo): VideoMetadata => {
@@ -374,18 +443,22 @@ export const Library: React.FC<LibraryProps> = ({
     let disposed = false
     const refresh = async () => {
       if (!isActive || document.visibilityState !== 'visible') return
-      if (refreshing) return
+      // The first load is already on its way.
+      if (refreshing || !hasLoadedRef.current) return
       refreshing = true
 
       try {
+        // Listing the folder is enough to see whether clips came or went. Reading every clip and
+        // its metadata is only worth it when they did.
+        const paths = await window.electronAPI.getClipPaths().catch(() => null)
+        if (disposed) return
+        const known = new Set(clipsRef.current.map(clip => clip.path))
+        if (paths?.length === known.size && paths.every(path => known.has(path))) return
+
         const freshList = await window.electronAPI.getClipsList()
         if (disposed) return
-        setClips(prev => {
-          if (freshList.length !== prev.length) return freshList
-          const prevPaths = new Set(prev.map(c => c.path))
-          const hasNew = freshList.some(c => !prevPaths.has(c.path))
-          return hasNew ? freshList : prev
-        })
+        seedMetadata(freshList)
+        setClips(freshList)
       } catch {
         // Silently ignore - this is just a fallback
       } finally {
@@ -405,7 +478,7 @@ export const Library: React.FC<LibraryProps> = ({
       document.removeEventListener('visibilitychange', refresh)
       window.removeEventListener('focus', refresh)
     }
-  }, [isRestored, isActive])
+  }, [isRestored, isActive, seedMetadata])
 
   // Refresh data for a specific clip
   const refreshClipData = useCallback(
@@ -450,14 +523,16 @@ export const Library: React.FC<LibraryProps> = ({
       setLoading(true)
       setError(null)
       const clipList = await window.electronAPI.getClipsList()
+      seedMetadata(clipList)
       setClips(clipList)
     } catch (err) {
       setError('Failed to load clips. Make sure the clips folder exists.')
       console.error(err)
     } finally {
+      hasLoadedRef.current = true
       setLoading(false)
     }
-  }, [])
+  }, [seedMetadata])
 
   // Handle metadata updates from Editor (real-time updates!) - defined first
   const handleMetadataUpdate = useCallback((clipId: string, newMetadata: ClipMetadata) => {
@@ -588,31 +663,16 @@ export const Library: React.FC<LibraryProps> = ({
       result = result.filter(clip => clip.metadata?.game === libraryState.selectedGame)
     }
 
-    // Parse date from filename like "2026-02-04_21-33-19.mp4", fallback to createdAt
-    const getClipDate = (clip: ClipInfo): number => {
-      const match = clip.filename.match(/^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})/)
-      if (match) {
-        const [, y, mo, d, h, mi, s] = match
-        const parsed = new Date(
-          Number(y),
-          Number(mo) - 1,
-          Number(d),
-          Number(h),
-          Number(mi),
-          Number(s)
-        )
-        if (!isNaN(parsed.getTime())) {
-          return parsed.getTime()
-        }
-      }
-      return new Date(clip.createdAt).getTime()
-    }
+    const dates =
+      libraryState.sortBy === 'date'
+        ? new Map(result.map(clip => [clip.id, getClipDate(clip)]))
+        : null
 
     result.sort((a, b) => {
       let comparison = 0
       switch (libraryState.sortBy) {
         case 'date':
-          comparison = getClipDate(b) - getClipDate(a)
+          comparison = (dates?.get(b.id) ?? 0) - (dates?.get(a.id) ?? 0)
           break
         case 'size':
           comparison = b.size - a.size
@@ -1094,6 +1154,7 @@ export const Library: React.FC<LibraryProps> = ({
     bulkExportAbortRef.current = false
 
     const failures: string[] = []
+    let notice: string | undefined
 
     for (let i = 0; i < selectedClips.length; i += 1) {
       if (bulkExportAbortRef.current) {
@@ -1186,6 +1247,7 @@ export const Library: React.FC<LibraryProps> = ({
         if (!result.success) {
           failures.push(`${clip.filename} (${result.error || 'export failed'})`)
         }
+        notice = result.notice ?? notice
       } catch (error) {
         console.error('[Library] Failed to export clip:', error)
         failures.push(`${clip.filename} (export failed)`)
@@ -1204,7 +1266,7 @@ export const Library: React.FC<LibraryProps> = ({
     } else if (failures.length > 0) {
       showBulkMessage(`Export completed with ${failures.length} errors`)
     } else {
-      showBulkMessage('Export completed')
+      showBulkMessage(notice ? `Export completed. ${notice}` : 'Export completed')
     }
     bulkExportAbortRef.current = false
     clearSelection()
@@ -1264,26 +1326,6 @@ export const Library: React.FC<LibraryProps> = ({
       rowRefCallbacksRef.current.clear()
     }
   }, [])
-
-  const formatFileSize = (bytes: number): string => {
-    if (bytes === 0) return '0 Bytes'
-    const k = 1024
-    const sizes = ['Bytes', 'KB', 'MB', 'GB']
-    const i = Math.floor(Math.log(bytes) / Math.log(k))
-    return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`
-  }
-
-  const formatDate = (dateString: string): string => {
-    const date = new Date(dateString)
-    return date.toLocaleString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true,
-    })
-  }
 
   const updateMeasuredRowHeight = useCallback((rowIndex: number, height: number) => {
     const nextHeight = Math.ceil(height)
@@ -1372,10 +1414,18 @@ export const Library: React.FC<LibraryProps> = ({
 
   const handleScroll = useCallback(
     (e: React.UIEvent<HTMLDivElement>) => {
-      const newScrollTop = e.currentTarget.scrollTop
+      const { scrollTop: newScrollTop, clientHeight } = e.currentTarget
       stopHoverPreview()
-      setScrollTop(newScrollTop)
       saveScrollPosition()
+      // The browser scrolls on its own. Render only when other rows come into view.
+      const offsets = rowOffsetsRef.current
+      const sameRows = (a: number, b: number) =>
+        findRowForOffset(offsets, a) === findRowForOffset(offsets, b)
+      setScrollTop(prev =>
+        sameRows(prev, newScrollTop) && sameRows(prev + clientHeight, newScrollTop + clientHeight)
+          ? prev
+          : newScrollTop
+      )
     },
     [saveScrollPosition, stopHoverPreview]
   )
@@ -1407,6 +1457,12 @@ export const Library: React.FC<LibraryProps> = ({
     return offsets
   }, [averageMeasuredRowHeight, estimatedRowHeight, measuredRowHeights, rowGap, totalRows])
   const totalHeight = rowOffsets[totalRows] ?? 0
+  rowOffsetsRef.current = rowOffsets
+
+  // Row positions moved (resize, filter, measured heights): the offset skipped above matters again.
+  useEffect(() => {
+    if (scrollRef.current) setScrollTop(scrollRef.current.scrollTop)
+  }, [rowOffsets, scrollRef])
 
   // Calculate which rows are visible
   const visibleStartRow =
@@ -1467,6 +1523,22 @@ export const Library: React.FC<LibraryProps> = ({
     }
   }, [filteredAndSortedClips, hoverPreviewClipId, visibleStartIndex, visibleEndIndex])
 
+  const hasListFilter = Boolean(
+    libraryState.showFavoritesOnly || libraryState.selectedTag || libraryState.selectedGame
+  )
+  const onlyFavoritesFilter =
+    libraryState.showFavoritesOnly &&
+    !libraryState.searchQuery &&
+    !libraryState.selectedTag &&
+    !libraryState.selectedGame
+  const clearFilters = () => {
+    setSearchQuery('')
+    setFilterBy('all')
+    setShowFavoritesOnly(false)
+    setSelectedTag(null)
+    setSelectedGame(null)
+  }
+
   return (
     <div className="flex h-full w-full flex-col bg-background-primary">
       {/* Toolbar */}
@@ -1481,7 +1553,12 @@ export const Library: React.FC<LibraryProps> = ({
                   ? 'Favorites'
                   : 'All Clips'}
           </h2>
-          <span className="text-sm text-text-muted">{filteredAndSortedClips.length} clips</span>
+          {!(loading && clips.length === 0) && (
+            <span className="text-sm text-text-muted">
+              {filteredAndSortedClips.length}{' '}
+              {filteredAndSortedClips.length === 1 ? 'clip' : 'clips'}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-3">
@@ -1493,7 +1570,7 @@ export const Library: React.FC<LibraryProps> = ({
               placeholder="Search clips..."
               value={libraryState.searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
-              className="input w-64 pl-10"
+              className="input h-10 w-64 py-0 pl-10 text-sm"
             />
           </div>
 
@@ -1503,7 +1580,7 @@ export const Library: React.FC<LibraryProps> = ({
               <select
                 value={libraryState.sortBy}
                 onChange={e => setSortBy(e.target.value as 'date' | 'size' | 'name' | 'favorite')}
-                className="input cursor-pointer appearance-none bg-background-secondary py-2 pl-4 pr-10"
+                className="input h-10 cursor-pointer appearance-none bg-background-secondary py-0 pl-4 pr-10 text-sm"
               >
                 <option value="date">Sort by Date</option>
                 <option value="size">Sort by Size</option>
@@ -1514,7 +1591,7 @@ export const Library: React.FC<LibraryProps> = ({
             </div>
             <button
               onClick={toggleSortDirection}
-              className="flex items-center justify-center rounded-lg border border-border bg-background-secondary p-2 text-text-muted transition-all hover:bg-background-tertiary hover:text-text-primary"
+              className="flex h-10 w-10 items-center justify-center rounded-lg border border-border bg-background-secondary text-text-muted transition-all hover:bg-background-tertiary hover:text-text-primary"
               title={libraryState.sortDirection === 'desc' ? 'Sort ascending' : 'Sort descending'}
             >
               {libraryState.sortDirection === 'desc' ? (
@@ -1526,7 +1603,7 @@ export const Library: React.FC<LibraryProps> = ({
           </div>
 
           {/* View Toggle */}
-          <div className="flex items-center rounded-lg border border-border bg-background-secondary p-1">
+          <div className="flex h-10 items-center rounded-lg border border-border bg-background-secondary px-[3px]">
             <button
               onClick={() => setViewMode('grid')}
               className={`rounded-md p-2 transition-all ${
@@ -1553,7 +1630,7 @@ export const Library: React.FC<LibraryProps> = ({
           <button
             onClick={loadClips}
             disabled={loading}
-            className="flex items-center gap-2 rounded-lg border border-border bg-background-secondary p-2 text-text-muted transition-all hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
+            className="flex h-10 w-10 items-center justify-center rounded-lg border border-border bg-background-secondary text-text-muted transition-all hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
             title="Refresh clips list"
           >
             <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
@@ -1564,15 +1641,15 @@ export const Library: React.FC<LibraryProps> = ({
       {/* Selection Toolbar */}
       {selectionActive && (
         <div className="flex shrink-0 flex-col border-b border-border bg-background-secondary/60">
-          <div className="flex h-12 items-center justify-between px-6">
-            <div className="flex items-center gap-3 text-sm text-text-primary">
+          <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-4 gap-y-2 px-6 py-2">
+            <div className="flex shrink-0 items-center gap-2 whitespace-nowrap text-sm text-text-primary xl:gap-3">
               <span className="font-medium">{selectedCount} selected</span>
               <button
                 type="button"
                 onClick={selectAllVisible}
                 className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-2 py-1 text-xs text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary"
               >
-                <CheckSquare className="h-3 w-3" />
+                <CheckSquare className="hidden h-3 w-3 xl:block" />
                 Select all
               </button>
               <button
@@ -1580,22 +1657,19 @@ export const Library: React.FC<LibraryProps> = ({
                 onClick={clearSelection}
                 className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-2 py-1 text-xs text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary"
               >
-                <X className="h-3 w-3" />
+                <X className="hidden h-3 w-3 xl:block" />
                 Clear
               </button>
-              {bulkActionMessage && (
-                <span className="ml-2 text-xs text-text-muted">{bulkActionMessage}</span>
-              )}
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 whitespace-nowrap xl:gap-2">
               <button
                 type="button"
                 onClick={handleBulkFavoriteToggle}
                 disabled={isBulkDeleting || isBulkTagApplying || isBulkExporting}
-                className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-3 py-1.5 text-xs font-medium text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-2 py-1.5 text-xs font-medium text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50 xl:px-3"
               >
-                <Heart className="h-3 w-3" />
+                <Heart className="hidden h-3 w-3 xl:block" />
                 {selectedClips.every(clip => clip.metadata?.favorite) ? 'Unfavorite' : 'Favorite'}
               </button>
               <button
@@ -1606,9 +1680,9 @@ export const Library: React.FC<LibraryProps> = ({
                   setBulkTagValue('')
                 }}
                 disabled={isBulkDeleting || isBulkTagApplying || isBulkExporting}
-                className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-3 py-1.5 text-xs font-medium text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-2 py-1.5 text-xs font-medium text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50 xl:px-3"
               >
-                <Tag className="h-3 w-3" />
+                <Tag className="hidden h-3 w-3 xl:block" />
                 Add Tag
               </button>
               <button
@@ -1619,9 +1693,9 @@ export const Library: React.FC<LibraryProps> = ({
                   setBulkTagValue('')
                 }}
                 disabled={isBulkDeleting || isBulkTagApplying || isBulkExporting}
-                className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-3 py-1.5 text-xs font-medium text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-2 py-1.5 text-xs font-medium text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50 xl:px-3"
               >
-                <Tag className="h-3 w-3" />
+                <Tag className="hidden h-3 w-3 xl:block" />
                 Remove Tag
               </button>
               <button
@@ -1633,9 +1707,9 @@ export const Library: React.FC<LibraryProps> = ({
                   setGameSearchQuery('')
                 }}
                 disabled={isBulkDeleting || isBulkTagApplying || isBulkExporting}
-                className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-3 py-1.5 text-xs font-medium text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-2 py-1.5 text-xs font-medium text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50 xl:px-3"
               >
-                <Gamepad2 className="h-3 w-3" />
+                <Gamepad2 className="hidden h-3 w-3 xl:block" />
                 Add Game
               </button>
               <button
@@ -1647,9 +1721,9 @@ export const Library: React.FC<LibraryProps> = ({
                   setGameSearchQuery('')
                 }}
                 disabled={isBulkDeleting || isBulkTagApplying || isBulkExporting}
-                className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-3 py-1.5 text-xs font-medium text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-2 py-1.5 text-xs font-medium text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50 xl:px-3"
               >
-                <Gamepad2 className="h-3 w-3" />
+                <Gamepad2 className="hidden h-3 w-3 xl:block" />
                 Remove Game
               </button>
               <div className="relative">
@@ -1657,7 +1731,7 @@ export const Library: React.FC<LibraryProps> = ({
                   type="button"
                   onClick={() => setShowExportSizeDropdown(prev => !prev)}
                   disabled={isBulkDeleting || isBulkTagApplying || isBulkExporting}
-                  className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-3 py-1.5 text-xs font-medium text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                  className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-2 py-1.5 text-xs font-medium text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50 xl:px-3"
                 >
                   Size:
                   <span className="text-text-primary">
@@ -1692,14 +1766,15 @@ export const Library: React.FC<LibraryProps> = ({
                 )}
               </div>
               <label className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-2 py-1.5 text-xs text-text-muted">
-                Compression:
+                <span className="hidden xl:inline">Compression:</span>
                 <select
+                  aria-label="Compression"
                   value={bulkExportCodec}
                   onChange={event =>
                     setBulkExportCodec(event.target.value === 'av1' ? 'av1' : 'h264')
                   }
                   disabled={bulkTargetSizeMB === 'original' || isBulkExporting}
-                  title="AV1 gives better quality per MB but requires an NVIDIA RTX 40-series or newer GPU"
+                  title="AV1 gives better quality per MB but takes longer on graphics cards without AV1 encoding"
                   className="bg-transparent text-text-primary outline-none disabled:opacity-50"
                 >
                   <option value="h264">H.264</option>
@@ -1710,18 +1785,18 @@ export const Library: React.FC<LibraryProps> = ({
                 type="button"
                 onClick={handleBulkExport}
                 disabled={isBulkDeleting || isBulkTagApplying || isBulkExporting}
-                className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-3 py-1.5 text-xs font-medium text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50"
+                className="flex items-center gap-1 rounded-md border border-border bg-background-secondary px-2 py-1.5 text-xs font-medium text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-50 xl:px-3"
               >
-                <Download className="h-3 w-3" />
+                <Download className="hidden h-3 w-3 xl:block" />
                 Export
               </button>
               <button
                 type="button"
                 onClick={() => setShowDeleteConfirm(true)}
                 disabled={isBulkDeleting || isBulkTagApplying || isBulkExporting}
-                className="flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-400 transition-colors hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+                className="flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/10 px-2 py-1.5 text-xs font-medium text-red-400 transition-colors hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-50 xl:px-3"
               >
-                <Trash2 className="h-3 w-3" />
+                <Trash2 className="hidden h-3 w-3 xl:block" />
                 Delete
               </button>
             </div>
@@ -1750,15 +1825,25 @@ export const Library: React.FC<LibraryProps> = ({
               </div>
             </div>
           )}
+        </div>
+      )}
 
-          {!isBulkExporting && bulkExportErrors.length > 0 && (
-            <div className="border-t border-border px-6 py-2">
-              <p className="text-xs text-red-400">
-                Export errors: {bulkExportErrors.slice(0, 2).join(', ')}
-                {bulkExportErrors.length > 2 ? ` +${bulkExportErrors.length - 2} more` : ''}
-              </p>
-            </div>
-          )}
+      {/* Outside the selection toolbar: finishing an export clears the selection */}
+      {!isBulkExporting && bulkExportErrors.length > 0 && (
+        <div className="flex shrink-0 items-center gap-3 border-b border-red-500/30 bg-red-500/10 px-6 py-2 text-xs text-red-400">
+          <p className="min-w-0 flex-1 truncate" title={bulkExportErrors.join('\n')}>
+            Export errors: {bulkExportErrors.slice(0, 2).join(', ')}
+            {bulkExportErrors.length > 2 ? ` +${bulkExportErrors.length - 2} more` : ''}
+          </p>
+          <button
+            type="button"
+            onClick={() => setBulkExportErrors([])}
+            aria-label="Dismiss export errors"
+            title="Dismiss"
+            className="rounded-md p-1 transition-colors hover:bg-red-500/20"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -1795,26 +1880,33 @@ export const Library: React.FC<LibraryProps> = ({
         {allTags.length > 0 && (
           <>
             <div className="mx-2 h-6 w-px bg-border" />
-            <div className="relative">
-              <select
-                value={libraryState.selectedTag || ''}
-                onChange={e => {
-                  const value = e.target.value
-                  setSelectedTag(value || null)
-                }}
-                className={`cursor-pointer appearance-none rounded-md px-3 py-1.5 pr-8 text-sm font-medium transition-all ${
-                  libraryState.selectedTag
-                    ? 'bg-accent-primary text-background-primary'
-                    : 'bg-background-secondary text-text-muted hover:bg-background-tertiary hover:text-text-primary'
-                }`}
-              >
-                <option value="">All Tags</option>
-                {allTags.map(tag => (
-                  <option key={tag} value={tag}>
-                    {tag} ({tagCounts[tag]})
-                  </option>
-                ))}
-              </select>
+            <div className="flex items-center">
+              <div className="relative">
+                <select
+                  value={libraryState.selectedTag || ''}
+                  onChange={e => {
+                    const value = e.target.value
+                    setSelectedTag(value || null)
+                  }}
+                  className={`cursor-pointer appearance-none rounded-md px-3 py-1.5 pr-8 text-sm font-medium transition-all ${
+                    libraryState.selectedTag
+                      ? 'bg-accent-primary text-background-primary'
+                      : 'bg-background-secondary text-text-muted hover:bg-background-tertiary hover:text-text-primary'
+                  }`}
+                >
+                  <option value="">All Tags</option>
+                  {allTags.map(tag => (
+                    <option key={tag} value={tag}>
+                      {tag} ({tagCounts[tag]})
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown
+                  className={`pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 ${
+                    libraryState.selectedTag ? 'text-background-primary' : 'text-text-muted'
+                  }`}
+                />
+              </div>
               {libraryState.selectedTag && (
                 <button
                   onClick={() => setSelectedTag(null)}
@@ -1830,29 +1922,40 @@ export const Library: React.FC<LibraryProps> = ({
 
         {/* Game Filter Dropdown - Always visible */}
         <div className="mx-2 h-6 w-px bg-border" />
-        <div className="relative flex items-center">
+        <div className="flex items-center">
           {allGames.length > 0 ? (
             <>
-              <Gamepad2 className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-text-muted" />
-              <select
-                value={libraryState.selectedGame || ''}
-                onChange={e => {
-                  const value = e.target.value
-                  setSelectedGame(value || null)
-                }}
-                className={`cursor-pointer appearance-none rounded-md py-1.5 pl-7 pr-8 text-sm font-medium transition-all ${
-                  libraryState.selectedGame
-                    ? 'bg-accent-primary text-background-primary'
-                    : 'bg-background-secondary text-text-muted hover:bg-background-tertiary hover:text-text-primary'
-                }`}
-              >
-                <option value="">All Games</option>
-                {allGames.map(game => (
-                  <option key={game} value={game}>
-                    {game} ({gameCounts[game]})
-                  </option>
-                ))}
-              </select>
+              <div className="relative">
+                <Gamepad2
+                  className={`pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 ${
+                    libraryState.selectedGame ? 'text-background-primary' : 'text-text-muted'
+                  }`}
+                />
+                <select
+                  value={libraryState.selectedGame || ''}
+                  onChange={e => {
+                    const value = e.target.value
+                    setSelectedGame(value || null)
+                  }}
+                  className={`cursor-pointer appearance-none rounded-md py-1.5 pl-7 pr-8 text-sm font-medium transition-all ${
+                    libraryState.selectedGame
+                      ? 'bg-accent-primary text-background-primary'
+                      : 'bg-background-secondary text-text-muted hover:bg-background-tertiary hover:text-text-primary'
+                  }`}
+                >
+                  <option value="">All Games</option>
+                  {allGames.map(game => (
+                    <option key={game} value={game}>
+                      {game} ({gameCounts[game]})
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown
+                  className={`pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 ${
+                    libraryState.selectedGame ? 'text-background-primary' : 'text-text-muted'
+                  }`}
+                />
+              </div>
               {libraryState.selectedGame && (
                 <button
                   type="button"
@@ -1889,8 +1992,13 @@ export const Library: React.FC<LibraryProps> = ({
       </div>
 
       {/* Content */}
-      <div ref={scrollRef} onScroll={handleScroll} className="flex-1 overflow-y-auto p-6">
-        {loading ? (
+      {/* Its own opaque background lets Chromium scroll it without repainting every frame. */}
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="flex-1 overflow-y-auto bg-background-primary p-6"
+      >
+        {loading && clips.length === 0 ? (
           <div className="flex h-full items-center justify-center">
             <div className="flex flex-col items-center gap-4 text-text-muted">
               <Loader2 className="h-8 w-8 animate-spin" />
@@ -1898,27 +2006,43 @@ export const Library: React.FC<LibraryProps> = ({
             </div>
           </div>
         ) : error ? (
-          <div className="flex h-full items-center justify-center">
-            <div className="text-center">
-              <p className="mb-4 text-text-secondary">{error}</p>
-              <button type="button" onClick={loadClips} className="btn-primary">
-                Retry
-              </button>
-            </div>
-          </div>
-        ) : filteredAndSortedClips.length === 0 ? (
-          <div className="flex h-full items-center justify-center">
-            <div className="text-center">
-              <p className="mb-2 text-lg text-text-muted">No clips found</p>
-              <p className="text-sm text-text-muted">
-                {libraryState.selectedTag
-                  ? `No clips tagged with "${libraryState.selectedTag}". Try selecting a different tag or add this tag to clips in the editor.`
-                  : libraryState.showFavoritesOnly
-                    ? 'No favorite clips yet. Mark clips as favorites to see them here.'
-                    : 'Clips will appear here when you save them with F9 in ClipVault'}
+          <EmptyState icon={AlertTriangle} title="Could not load your clips" tone="error">
+            <p>{error}</p>
+            <button type="button" onClick={loadClips} className="btn-primary mt-5 text-sm">
+              Try again
+            </button>
+          </EmptyState>
+        ) : clips.length === 0 ? (
+          <EmptyState icon={Film} title="No clips yet">
+            {saveHotkey ? (
+              <p>
+                Press{' '}
+                <kbd className="mx-0.5 rounded border border-border bg-background-tertiary px-2 py-0.5 font-mono text-xs text-text-primary">
+                  {saveHotkey}
+                </kbd>{' '}
+                while you play and your clip shows up here.
               </p>
-            </div>
-          </div>
+            ) : (
+              <p>Clips you save show up here.</p>
+            )}
+          </EmptyState>
+        ) : filteredAndSortedClips.length === 0 ? (
+          onlyFavoritesFilter ? (
+            <EmptyState icon={Star} title="No favorites yet">
+              <p>Open a clip and press the star to keep it here.</p>
+            </EmptyState>
+          ) : (
+            <EmptyState icon={SearchX} title="No matching clips">
+              <p>
+                {libraryState.searchQuery
+                  ? `Nothing matches “${libraryState.searchQuery}”${hasListFilter ? ' with these filters' : ''}.`
+                  : 'No clip matches all of these filters.'}
+              </p>
+              <button type="button" onClick={clearFilters} className="btn-secondary mt-5 text-sm">
+                {hasListFilter ? 'Clear filters' : 'Clear search'}
+              </button>
+            </EmptyState>
+          )
         ) : (
           <>
             {/* Spacer for rows above visible range */}
@@ -1958,7 +2082,7 @@ export const Library: React.FC<LibraryProps> = ({
                         onEditGame={handleEditGame}
                         previewSrc={
                           isActive && hoverPreviewEnabled && hoverPreviewClipId === clip.id
-                            ? `clipvault://clip/${encodeURIComponent(clip.filename)}`
+                            ? clipVideoUrl(clip.path, clip.modifiedAt)
                             : undefined
                         }
                         isPreviewActive={
@@ -1976,6 +2100,23 @@ export const Library: React.FC<LibraryProps> = ({
             {/* Spacer for rows below visible range */}
             {bottomSpacerHeight > 0 && <div style={{ height: bottomSpacerHeight }} />}
           </>
+        )}
+      </div>
+
+      {/* Result of the last bulk action. The selection toolbar is already gone by then. */}
+      <div
+        role="status"
+        className="pointer-events-none fixed inset-x-0 bottom-6 z-40 flex justify-center px-6"
+      >
+        {bulkActionMessage && (
+          <div className="flex animate-slide-up items-center gap-2.5 rounded-lg border border-border bg-background-elevated px-4 py-3 text-sm font-medium text-text-primary shadow-lg shadow-black/50">
+            {/fail|error/i.test(bulkActionMessage) ? (
+              <AlertTriangle className="h-4 w-4 text-red-400" />
+            ) : (
+              <CheckCircle className="h-4 w-4 text-accent-primary" />
+            )}
+            {bulkActionMessage}
+          </div>
         )}
       </div>
 

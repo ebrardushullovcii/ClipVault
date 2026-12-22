@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState, memo } from 'react'
 import { Play, Clock, HardDrive, Film, Maximize, Gamepad2, Plus, Star, Check } from 'lucide-react'
 import type { VideoMetadata } from '../../hooks/useVideoMetadata'
 import type { ClipInfo } from '../../types/electron'
+import { clipCut, pictureCutMs } from '../../../main/clipCut'
 import { releaseVideo } from '../../utils/media'
 
 interface ClipCardProps {
@@ -10,11 +11,17 @@ interface ClipCardProps {
   formatFileSize: (bytes: number) => string
   formatDate: (dateString: string) => string
   thumbnailUrl?: string
+  /** False while `thumbnailUrl` is missing or shows another moment than the clip's cut. */
+  isThumbnailCurrent: boolean
   metadata?: VideoMetadata
   clipIndex?: number
   isSelected?: boolean
   showSelection?: boolean
-  onGenerateThumbnail: (clipId: string, videoPath: string) => Promise<string | undefined>
+  onGenerateThumbnail: (
+    clipId: string,
+    videoPath: string,
+    cutMs: number
+  ) => Promise<string | undefined>
   onFetchMetadata: (clipId: string, videoPath: string) => Promise<VideoMetadata | undefined>
   onOpenEditor?: (clip: ClipInfo, metadata: VideoMetadata) => void
   onCardClick?: (clip: ClipInfo, index: number, event: React.MouseEvent<HTMLDivElement>) => void
@@ -44,6 +51,7 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
     formatFileSize,
     formatDate,
     thumbnailUrl,
+    isThumbnailCurrent,
     metadata,
     clipIndex,
     isSelected = false,
@@ -68,6 +76,22 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
     const observerRef = useRef<IntersectionObserver | null>(null)
     const retryCountRef = useRef(0)
     const maxRetries = 3
+    const cutMs = pictureCutMs(clip.metadata)
+    const cut = clipCut(clip.metadata, metadata?.duration)
+    // The fragment makes the video open at the cut, without showing the clip's beginning first.
+    const previewUrl = previewSrc && cut?.start ? `${previewSrc}#t=${cut.start}` : previewSrc
+
+    const restartCut = () => {
+      const video = previewVideoRef.current
+      if (!video) return
+      video.currentTime = cut?.start ?? 0
+      void video.play().catch(() => {})
+    }
+
+    // A moved cut needs a new picture, however often the last one was tried.
+    useEffect(() => {
+      retryCountRef.current = 0
+    }, [cutMs])
 
     // Lazy loading with intersection observer
     useEffect(() => {
@@ -75,7 +99,7 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
       if (!element) return
 
       // If we already have both thumbnail and metadata, don't observe
-      if (thumbnailUrl && metadata) {
+      if (isThumbnailCurrent && metadata) {
         setIsVisible(true)
         return
       }
@@ -89,7 +113,7 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
             // 3. Either hasn't attempted yet, or something is still missing (retry). The thumbnail
             //    can arrive first and cancel the timer that was going to load the metadata too.
             if (entry.isIntersecting && retryCountRef.current < maxRetries) {
-              const shouldRetry = hasAttemptedRef.current && (!thumbnailUrl || !metadata)
+              const shouldRetry = hasAttemptedRef.current && (!isThumbnailCurrent || !metadata)
 
               if (!hasAttemptedRef.current || shouldRetry) {
                 setIsVisible(true)
@@ -100,8 +124,8 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
                 timeoutRef.current = setTimeout(async () => {
                   try {
                     // Check again at call time in case props updated
-                    if (!thumbnailUrl) {
-                      await onGenerateThumbnail(clip.id, clip.path)
+                    if (!isThumbnailCurrent) {
+                      await onGenerateThumbnail(clip.id, clip.path, cutMs)
                     }
                     if (!metadata) {
                       await onFetchMetadata(clip.id, clip.path)
@@ -113,7 +137,7 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
                 }, Math.random() * 100) // Slightly longer stagger
 
                 // Keep observing for retries until we have the thumbnail
-                if (thumbnailUrl && metadata && observerRef.current) {
+                if (isThumbnailCurrent && metadata && observerRef.current) {
                   observerRef.current.unobserve(element)
                 }
               }
@@ -136,7 +160,15 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
           observerRef.current.disconnect()
         }
       }
-    }, [clip.id, clip.path, thumbnailUrl, metadata, onGenerateThumbnail, onFetchMetadata])
+    }, [
+      clip.id,
+      clip.path,
+      cutMs,
+      isThumbnailCurrent,
+      metadata,
+      onGenerateThumbnail,
+      onFetchMetadata,
+    ])
 
     useEffect(() => {
       if (!isPreviewActive) {
@@ -154,11 +186,11 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
 
     useEffect(() => {
       const video = previewVideoRef.current
-      if (video && previewSrc && !video.hasAttribute('src')) video.src = previewSrc
+      if (video && previewUrl && !video.hasAttribute('src')) video.src = previewUrl
       return () => {
         if (video) releaseVideo(video)
       }
-    }, [isPreviewActive, previewSrc])
+    }, [isPreviewActive, previewUrl])
 
     const handleClick = (event: React.MouseEvent<HTMLDivElement>) => {
       if (onCardClick) {
@@ -272,15 +304,15 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
             </div>
           )}
 
-          {isPreviewActive && previewSrc && (
+          {isPreviewActive && previewUrl && (
             <video
               ref={previewVideoRef}
-              src={previewSrc}
+              src={previewUrl}
               className={`absolute inset-0 h-full w-full object-cover transition-opacity duration-150 ${
                 isPreviewReady ? 'opacity-100' : 'opacity-0'
               }`}
               muted
-              loop
+              loop={!cut}
               playsInline
               preload="metadata"
               disablePictureInPicture
@@ -291,6 +323,10 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
                   void video.play().catch(() => {})
                 }
               }}
+              onTimeUpdate={event => {
+                if (cut?.end && event.currentTarget.currentTime >= cut.end) restartCut()
+              }}
+              onEnded={restartCut}
               onWaiting={() => setIsPreviewReady(false)}
               onError={() => setIsPreviewReady(false)}
             />
@@ -404,6 +440,9 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
       prevProps.clip.modifiedAt === nextProps.clip.modifiedAt &&
       prevProps.viewMode === nextProps.viewMode &&
       prevProps.thumbnailUrl === nextProps.thumbnailUrl &&
+      prevProps.isThumbnailCurrent === nextProps.isThumbnailCurrent &&
+      prevProps.clip.metadata?.trim?.start === nextProps.clip.metadata?.trim?.start &&
+      prevProps.clip.metadata?.trim?.end === nextProps.clip.metadata?.trim?.end &&
       prevProps.previewSrc === nextProps.previewSrc &&
       prevProps.isPreviewActive === nextProps.isPreviewActive &&
       Boolean(prevProps.onPreviewStart) === Boolean(nextProps.onPreviewStart) &&

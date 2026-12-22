@@ -310,8 +310,9 @@ export interface ElectronAPI {
   saveClipMetadata: (clipId: string, metadata: ClipMetadata) => Promise<boolean>
   getClipMetadata: (clipId: string) => Promise<ClipMetadata | null>
   deleteClip: (clipId: string) => Promise<{ success: boolean }>
-  generateThumbnail: (clipId: string, videoPath: string) => Promise<string>
-  getExistingThumbnails: () => Promise<{ [clipId: string]: string }>
+  /** `cutMs` is where the picture is taken; 0 is the beginning of the clip. */
+  generateThumbnail: (clipId: string, videoPath: string, cutMs: number) => Promise<string>
+  getExistingThumbnails: () => Promise<{ [clipId: string]: { [cutMs: number]: string } }>
   getVideoMetadata: (videoPath: string) => Promise<VideoMetadata>
   extractAudioTracks: (
     clipId: string,

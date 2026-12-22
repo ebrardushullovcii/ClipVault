@@ -6,6 +6,7 @@
 import { unlink, readdir, stat } from 'fs/promises'
 import { existsSync } from 'fs'
 import { join, basename } from 'path'
+import { parsePictureFile } from './clipCut'
 
 /**
  * Permanently delete a file (bypasses recycle bin on Windows)
@@ -82,10 +83,10 @@ export async function cleanupOrphanedCache(
     if (existsSync(thumbnailsPath)) {
       const thumbFiles = await readdir(thumbnailsPath)
       for (const thumbFile of thumbFiles) {
-        if (!thumbFile.endsWith('.jpg')) continue
+        const picture = parsePictureFile(thumbFile)
+        if (!picture) continue
 
-        const clipId = basename(thumbFile, '.jpg')
-        if (!validClipIds.has(clipId)) {
+        if (!validClipIds.has(picture.clipId)) {
           const thumbPath = join(thumbnailsPath, thumbFile)
           const deleted = await permanentDelete(thumbPath)
           if (deleted) {

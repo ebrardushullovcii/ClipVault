@@ -31,6 +31,7 @@ import { execFile, type ChildProcess } from 'child_process'
 import { constants as osConstants, cpus, setPriority } from 'os'
 import { promisify } from 'util'
 import { cleanupOrphanedCache, getCacheStats, formatBytes } from './cleanup'
+import { parsePictureFile, pictureCutMs, pictureFile } from './clipCut'
 import {
   exportEncoderChain,
   exportEncoderOptions,
@@ -179,7 +180,18 @@ function exitWhenIdle(): void {
   }, EXIT_DELAY_MS)
 }
 
+// True until the first window exists, and while a later one is being created. Opening ClipVault
+// again in that time (the second half of a double-click, an impatient click on the tray icon)
+// asks for the window that is about to appear anyway. Windows can deliver that request in the
+// middle of `new BrowserWindow()`, before `mainWindow` is set.
+let isWindowComing = true
+let openedWhileStarting = false
+
 function showMainWindow(): void {
+  if (isWindowComing) {
+    openedWhileStarting = true
+    return
+  }
   if (exitTimer) clearTimeout(exitTimer)
   exitTimer = null
   if (!mainWindow) {
@@ -424,7 +436,8 @@ const gotTheLock = app.requestSingleInstanceLock()
 
 if (!gotTheLock) {
   console.log('Another instance is already running. Quitting.')
-  app.quit()
+  // Not quit(): that lets the start below run on until the app is ready.
+  app.exit()
 } else {
   // Opening ClipVault again shows this window and brings back an exited recorder.
   app.on('second-instance', (_, commandLine) => {
@@ -461,35 +474,40 @@ async function createWindow() {
       }
     : { ...defaultWindowBounds }
 
-  mainWindow = new BrowserWindow({
-    ...initialBounds,
-    minWidth: 1000,
-    minHeight: 600,
-    title: 'ClipVault Editor',
-    backgroundColor: '#0f0f0f',
-    show: true, // Show immediately with background color
-    ...(windowIcon ? { icon: windowIcon } : {}),
-    webPreferences: {
-      preload: isDev
-        ? join(appDir, '..', 'preload', 'index.js')
-        : join(process.resourcesPath, 'app.asar', 'dist', 'preload', 'index.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: false,
-      webSecurity: false,
-    },
-    titleBarStyle: process.platform === 'win32' ? 'hidden' : 'hiddenInset',
-    ...(process.platform === 'win32'
-      ? {
-          titleBarOverlay: {
-            color: '#1a1a1a',
-            symbolColor: '#ffffff',
-            // One pixel short of the h-14 header so its bottom border runs under the controls.
-            height: 55,
-          },
-        }
-      : {}),
-  })
+  isWindowComing = true
+  try {
+    mainWindow = new BrowserWindow({
+      ...initialBounds,
+      minWidth: 1000,
+      minHeight: 600,
+      title: 'ClipVault Editor',
+      backgroundColor: '#0f0f0f',
+      show: true, // Show immediately with background color
+      ...(windowIcon ? { icon: windowIcon } : {}),
+      webPreferences: {
+        preload: isDev
+          ? join(appDir, '..', 'preload', 'index.js')
+          : join(process.resourcesPath, 'app.asar', 'dist', 'preload', 'index.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false,
+        webSecurity: false,
+      },
+      titleBarStyle: process.platform === 'win32' ? 'hidden' : 'hiddenInset',
+      ...(process.platform === 'win32'
+        ? {
+            titleBarOverlay: {
+              color: '#1a1a1a',
+              symbolColor: '#ffffff',
+              // One pixel short of the h-14 header so its bottom border runs under the controls.
+              height: 55,
+            },
+          }
+        : {}),
+    })
+  } finally {
+    isWindowComing = false
+  }
   console.log('Main window created, loading content...')
 
   if (savedWindowState?.isMaximized) {
@@ -1648,8 +1666,14 @@ const ensureSafeClipMetadataPath = (clipId: string): string =>
 const ensureSafeClipVideoPath = (clipId: string): string =>
   ensureSafeClipScopedPath(getClipsPath(), clipId, '.mp4')
 
-const ensureSafeClipThumbnailPath = (clipId: string): string =>
-  ensureSafeClipScopedPath(thumbnailsPath, clipId, '.jpg')
+const ensureSafeClipThumbnailPath = (clipId: string, cutMs: number): string =>
+  ensureSafeClipScopedPath(thumbnailsPath, clipId, pictureFile('', cutMs))
+
+/** Every picture of a clip: of its beginning, and of the cuts it had. */
+const getClipThumbnailPaths = async (clipId: string): Promise<string[]> =>
+  (await readdir(thumbnailsPath).catch(() => []))
+    .filter(file => parsePictureFile(file)?.clipId === clipId)
+    .map(file => join(thumbnailsPath, file))
 
 const ensureSafeClipAudioCachePath = (clipId: string, trackNumber: number): string => {
   if (!Number.isInteger(trackNumber) || trackNumber < 1 || trackNumber > 6) {
@@ -2218,7 +2242,7 @@ ipcMain.handle('clips:delete', async (_, clipId: string) => {
   try {
     audioExtractionControllers.get(clipId)?.abort()
     await Promise.allSettled([
-      activeThumbnailJobs.has(clipId) ? pendingThumbnailJobs.get(clipId) : undefined,
+      activeThumbnail?.clipId === clipId ? activeThumbnail.job : undefined,
       activeAudioExtractions.get(clipId),
       pendingMetadataSaves.get(clipId),
     ])
@@ -2227,7 +2251,7 @@ ipcMain.handle('clips:delete', async (_, clipId: string) => {
     const cleanup = await Promise.allSettled(
       [
         ensureSafeClipMetadataPath(clipId),
-        ensureSafeClipThumbnailPath(clipId),
+        ...(await getClipThumbnailPaths(clipId)),
         ...getAllClipAudioCachePaths(clipId),
       ].map(removeFileWithRetry)
     )
@@ -2344,7 +2368,7 @@ ipcMain.handle('dialog:save', async (_, options) => {
   return result
 })
 
-// Get all existing thumbnails (for instant library loading)
+// Get all existing thumbnails (for instant library loading), by clip and by the cut they show
 ipcMain.handle('clips:getExistingThumbnails', async () => {
   try {
     if (!existsSync(thumbnailsPath)) {
@@ -2352,13 +2376,13 @@ ipcMain.handle('clips:getExistingThumbnails', async () => {
     }
 
     const files = await readdir(thumbnailsPath)
-    const thumbnails: { [clipId: string]: string } = {}
+    const thumbnails: { [clipId: string]: { [cutMs: number]: string } } = {}
 
     for (const file of files) {
-      if (file.endsWith('.jpg')) {
-        const clipId = file.replace('.jpg', '')
-        thumbnails[clipId] = `clipvault://thumb/${encodeURIComponent(file)}`
-      }
+      const picture = parsePictureFile(file)
+      if (!picture) continue
+      thumbnails[picture.clipId] ??= {}
+      thumbnails[picture.clipId][picture.cutMs] = `clipvault://thumb/${encodeURIComponent(file)}`
     }
 
     console.log(`[Thumbnails] Found ${Object.keys(thumbnails).length} existing thumbnails`)
@@ -2369,71 +2393,95 @@ ipcMain.handle('clips:getExistingThumbnails', async () => {
   }
 })
 
-// All thumbnail callers share one queue and one in-flight job per clip.
+// Games and the rest of the PC come first; ffmpeg can take what is left.
+function runBelowOthers(command: ffmpeg.FfmpegCommand): void {
+  const { pid } = (command as unknown as { ffmpegProc: ChildProcess }).ffmpegProc
+  try {
+    if (pid) setPriority(pid, osConstants.priority.PRIORITY_BELOW_NORMAL)
+  } catch (error) {
+    console.warn('Could not lower the priority of ffmpeg:', error)
+  }
+}
+
+// All thumbnail callers share one queue and one job per picture.
 let thumbnailQueue: Promise<unknown> = Promise.resolve()
 const pendingThumbnailJobs = new Map<string, Promise<string>>()
-const activeThumbnailJobs = new Set<string>()
+let activeThumbnail: { clipId: string; job: Promise<string> } | null = null
 
-function generateClipThumbnail(clipId: string, videoPath: string): Promise<string> {
-  const thumbnailPath = ensureSafeClipThumbnailPath(clipId)
+/** Makes the picture of a clip's beginning, or of its cut at `cutMs`, unless there is one. */
+function generateClipThumbnail(clipId: string, videoPath: string, cutMs = 0): Promise<string> {
+  const thumbnailPath = ensureSafeClipThumbnailPath(clipId, cutMs)
   const expectedVideoPath = ensureSafeClipVideoPath(clipId)
   if (resolve(videoPath).toLowerCase() !== resolve(expectedVideoPath).toLowerCase()) {
     return Promise.reject(new Error('Thumbnail path does not match the clip.'))
   }
-  const existing = pendingThumbnailJobs.get(clipId)
+  const existing = pendingThumbnailJobs.get(thumbnailPath)
   if (existing) return existing
-  const job = thumbnailQueue
-    .then(async () => {
-      if (deletingClips.has(clipId)) throw new Error('Clip is being deleted.')
-      if (!existsSync(expectedVideoPath)) throw new Error('Clip no longer exists.')
-      activeThumbnailJobs.add(clipId)
-      const url = 'clipvault://thumb/' + encodeURIComponent(clipId + '.jpg')
+
+  const makeThumbnail = async (): Promise<string> => {
+    if (deletingClips.has(clipId)) throw new Error('Clip is being deleted.')
+    if (!existsSync(expectedVideoPath)) throw new Error('Clip no longer exists.')
+    const url = 'clipvault://thumb/' + encodeURIComponent(basename(thumbnailPath))
+    if (existsSync(thumbnailPath)) return url
+    await mkdir(thumbnailsPath, { recursive: true })
+    // The recorder can be making the same thumbnail, so only ever show finished files.
+    const partialPath = `${thumbnailPath}.partial`
+    // Up to four seconds of video have to be decoded to reach a cut. Leaving out the frames that
+    // no other frame needs halves that, and lands at most two frames behind the cut.
+    const seek =
+      cutMs > 0
+        ? ['-ss', (cutMs / 1000).toFixed(3), '-skip_frame', 'noref', '-threads', '2']
+        : ['-ss', '0.5', '-threads', '1']
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const command = ffmpeg(expectedVideoPath)
+          .inputOptions(seek)
+          .outputOptions([
+            '-vframes',
+            '1',
+            '-q:v',
+            '5',
+            '-threads',
+            '1',
+            '-filter_threads',
+            '1',
+            '-vf',
+            'scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2',
+            '-f',
+            'mjpeg',
+          ])
+          .output(partialPath)
+        command
+          .on('start', () => runBelowOthers(command))
+          .on('end', () => resolve())
+          .on('error', reject)
+          .run()
+      })
+      await rename(partialPath, thumbnailPath)
+      return url
+    } catch (error) {
+      await removeFileWithRetry(partialPath).catch(() => {})
       if (existsSync(thumbnailPath)) return url
-      await mkdir(thumbnailsPath, { recursive: true })
-      // The recorder can be making the same thumbnail, so only ever show finished files.
-      const partialPath = `${thumbnailPath}.partial`
-      try {
-        await new Promise<void>((resolve, reject) => {
-          ffmpeg(expectedVideoPath)
-            .inputOptions(['-ss', '0.5', '-threads', '1'])
-            .outputOptions([
-              '-vframes',
-              '1',
-              '-q:v',
-              '5',
-              '-threads',
-              '1',
-              '-filter_threads',
-              '1',
-              '-vf',
-              'scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2',
-              '-f',
-              'mjpeg',
-            ])
-            .output(partialPath)
-            .on('end', () => resolve())
-            .on('error', reject)
-            .run()
-        })
-        await rename(partialPath, thumbnailPath)
-        return url
-      } catch (error) {
-        await removeFileWithRetry(partialPath).catch(() => {})
-        if (existsSync(thumbnailPath)) return url
-        throw error
-      }
+      throw error
+    }
+  }
+
+  const job = thumbnailQueue
+    .then(() => {
+      activeThumbnail = { clipId, job: makeThumbnail() }
+      return activeThumbnail.job
     })
     .finally(() => {
-      pendingThumbnailJobs.delete(clipId)
-      activeThumbnailJobs.delete(clipId)
+      activeThumbnail = null
+      pendingThumbnailJobs.delete(thumbnailPath)
     })
-  pendingThumbnailJobs.set(clipId, job)
+  pendingThumbnailJobs.set(thumbnailPath, job)
   thumbnailQueue = job.catch(() => {})
   return job
 }
 
-ipcMain.handle('clips:generateThumbnail', (_, clipId: string, videoPath: string) =>
-  generateClipThumbnail(clipId, videoPath)
+ipcMain.handle('clips:generateThumbnail', (_, clipId: string, videoPath: string, cutMs: unknown) =>
+  generateClipThumbnail(clipId, videoPath, Number.isSafeInteger(cutMs) ? Number(cutMs) : 0)
 )
 
 // Get video file URL for loading in video element
@@ -2502,17 +2550,32 @@ ipcMain.handle('clips:getVideoMetadata', async (_, videoPath: string) => {
   }
 })
 
-// Fill missing thumbnails without delaying already-cached clips.
+// Fill missing thumbnails without delaying already-cached clips, newest clips first.
 async function preGenerateThumbnails() {
   try {
     const clipsDir = getClipsPath()
     const files = await readdir(clipsDir)
     const existing = new Set(await readdir(thumbnailsPath).catch(() => []))
-    for (const filename of files.filter(file => file.endsWith('.mp4'))) {
+    const cuts = new Map<string, number>()
+    for (const filename of files.filter(file => file.endsWith('.mp4')).reverse()) {
       const clipId = filename.slice(0, -4)
-      if (existing.has(`${clipId}.jpg`) || deletingClips.has(clipId)) continue
-      await generateClipThumbnail(clipId, join(clipsDir, filename)).catch(error =>
-        logThumbnail('Pre-generation failed: ' + filename + ': ' + error)
+      const metadata = await readFile(ensureSafeClipMetadataPath(clipId), 'utf-8')
+        .then(content => JSON.parse(content) as unknown)
+        .catch(() => null)
+      cuts.set(clipId, pictureCutMs(metadata))
+    }
+    // Pictures of cuts that were moved since.
+    for (const file of existing) {
+      const picture = parsePictureFile(file)
+      if (!picture?.cutMs || (cuts.get(picture.clipId) ?? picture.cutMs) === picture.cutMs) continue
+      await removeFileWithRetry(join(thumbnailsPath, file)).catch(() => {})
+    }
+    for (const [clipId, cutMs] of cuts) {
+      // The library can have asked for it in the meantime.
+      if (existsSync(ensureSafeClipThumbnailPath(clipId, cutMs)) || deletingClips.has(clipId))
+        continue
+      await generateClipThumbnail(clipId, join(clipsDir, `${clipId}.mp4`), cutMs).catch(error =>
+        logThumbnail('Pre-generation failed: ' + clipId + ': ' + error)
       )
       await new Promise(resolve => setTimeout(resolve, 250))
     }
@@ -4405,13 +4468,7 @@ ipcMain.handle(
 
           command
             .on('start', () => {
-              // Games and the rest of the PC come first; an export can take what is left
-              const { pid } = (command as unknown as { ffmpegProc: ChildProcess }).ffmpegProc
-              try {
-                if (pid) setPriority(pid, osConstants.priority.PRIORITY_BELOW_NORMAL)
-              } catch (error) {
-                console.warn('Could not lower the export priority:', error)
-              }
+              runBelowOthers(command)
             })
             .on('progress', progress => {
               if (mainWindow && progress.percent && !sample) {
@@ -4659,10 +4716,7 @@ ipcMain.handle(
 
       // Step 6: Delete cached thumbnail and all audio tracks (1..6) so they regenerate
       try {
-        const thumbPath = ensureSafeClipThumbnailPath(clipId)
-        if (existsSync(thumbPath)) {
-          await fsUnlinkAsync(thumbPath)
-        }
+        for (const thumbPath of await getClipThumbnailPaths(clipId)) await fsUnlinkAsync(thumbPath)
         for (const trackPath of getAllClipAudioCachePaths(clipId)) {
           if (existsSync(trackPath)) await fsUnlinkAsync(trackPath)
         }
@@ -4759,8 +4813,10 @@ app.whenReady().then(async () => {
   if (isStartupMode) {
     await startRecorder(getBackendPaths().backendPath)
     await restoreStartupEntry()
-    app.quit()
-    return
+    if (!openedWhileStarting) {
+      app.quit()
+      return
+    }
   }
 
   // Register protocol handler FIRST, before creating window

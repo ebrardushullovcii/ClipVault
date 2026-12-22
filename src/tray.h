@@ -47,6 +47,7 @@ private:
     bool wants_icon_ = false;
     bool icon_visible_ = false;
     bool can_save_ = false;
+    bool second_click_ = false;
     std::wstring status_ = L"Starting...";
 };
 

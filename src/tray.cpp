@@ -182,7 +182,14 @@ LRESULT SystemTray::handle(UINT message, WPARAM wparam, LPARAM lparam)
 {
     if (message == kTrayMessage) {
         switch (LOWORD(lparam)) {
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK:
+            second_click_ = LOWORD(lparam) == WM_LBUTTONDBLCLK;
+            break;
         case WM_LBUTTONUP:
+            // The first click of a double-click is opening the window already.
+            if (second_click_) break;
+            [[fallthrough]];
         case NIN_BALLOONUSERCLICK:
             if (on_command) on_command(Command::OpenWindow);
             break;

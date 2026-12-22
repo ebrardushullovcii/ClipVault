@@ -29,6 +29,7 @@ import { GameTagEditor } from '../GameTagEditor'
 import { useThumbnails } from '../../hooks/useThumbnails'
 import { useVideoMetadata, type VideoMetadata } from '../../hooks/useVideoMetadata'
 import { useLibraryState } from '../../hooks/useLibraryState'
+import { pictureCutMs } from '../../../main/clipCut'
 import { clipVideoUrl } from '../../utils/media'
 import type {
   ClipInfo,
@@ -303,43 +304,40 @@ export const Library: React.FC<LibraryProps> = ({
     [clearHoverPreviewTimer]
   )
 
-  const requestHoverPreview = useCallback(
-    (clipId: string) => {
-      if (!hoverPreviewEnabled || !isActive || document.visibilityState === 'hidden') {
+  // Cards are not rendered again just because this callback changed, so it reads the current state
+  // from a ref. A card that changed behind the open editor would otherwise go on believing that
+  // the library is hidden, and never show a preview again.
+  const hoverPreviewStateRef = useRef({ allowed: false, activeClipId: hoverPreviewClipId })
+  hoverPreviewStateRef.current = {
+    allowed: hoverPreviewEnabled && isActive && !selectionActive,
+    activeClipId: hoverPreviewClipId,
+  }
+
+  const requestHoverPreview = useCallback((clipId: string) => {
+    const { allowed, activeClipId } = hoverPreviewStateRef.current
+    if (!allowed || activeClipId === clipId || document.visibilityState === 'hidden') return
+
+    if (hoverPreviewTimerRef.current) {
+      clearTimeout(hoverPreviewTimerRef.current)
+    }
+
+    pendingHoverPreviewClipIdRef.current = clipId
+
+    // Stop current preview immediately so only one decoder stays active.
+    setHoverPreviewClipId(prev => (prev && prev !== clipId ? null : prev))
+
+    hoverPreviewTimerRef.current = setTimeout(() => {
+      const pendingClipId = pendingHoverPreviewClipIdRef.current
+      hoverPreviewTimerRef.current = null
+      pendingHoverPreviewClipIdRef.current = null
+
+      if (!pendingClipId) {
         return
       }
 
-      if (selectionActive) {
-        return
-      }
-
-      if (hoverPreviewClipId === clipId) {
-        return
-      }
-
-      if (hoverPreviewTimerRef.current) {
-        clearTimeout(hoverPreviewTimerRef.current)
-      }
-
-      pendingHoverPreviewClipIdRef.current = clipId
-
-      // Stop current preview immediately so only one decoder stays active.
-      setHoverPreviewClipId(prev => (prev && prev !== clipId ? null : prev))
-
-      hoverPreviewTimerRef.current = setTimeout(() => {
-        const pendingClipId = pendingHoverPreviewClipIdRef.current
-        hoverPreviewTimerRef.current = null
-        pendingHoverPreviewClipIdRef.current = null
-
-        if (!pendingClipId) {
-          return
-        }
-
-        setHoverPreviewClipId(prev => (prev === pendingClipId ? prev : pendingClipId))
-      }, HOVER_PREVIEW_DELAY_MS)
-    },
-    [hoverPreviewClipId, hoverPreviewEnabled, selectionActive, isActive]
-  )
+      setHoverPreviewClipId(prev => (prev === pendingClipId ? prev : pendingClipId))
+    }, HOVER_PREVIEW_DELAY_MS)
+  }, [])
 
   useEffect(() => {
     if (!isActive) stopHoverPreview()
@@ -493,7 +491,8 @@ export const Library: React.FC<LibraryProps> = ({
           // Trigger thumbnail generation
           if (updatedClip.path && updatedClip.size > 0) {
             console.log(`[Library] Generating thumbnail for ${filename}...`)
-            generateThumbnail(updatedClip.id, updatedClip.path, force)
+            const cutMs = pictureCutMs(updatedClip.metadata)
+            generateThumbnail(updatedClip.id, updatedClip.path, cutMs, force)
               .then(() => console.log(`[Library] Thumbnail generated for ${filename}`))
               .catch(err =>
                 console.error(`[Library] Failed to generate thumbnail for ${filename}:`, err)
@@ -535,13 +534,19 @@ export const Library: React.FC<LibraryProps> = ({
   }, [seedMetadata])
 
   // Handle metadata updates from Editor (real-time updates!) - defined first
-  const handleMetadataUpdate = useCallback((clipId: string, newMetadata: ClipMetadata) => {
-    setClips(prev =>
-      prev.map(clip =>
-        clip.id === clipId ? { ...clip, metadata: { ...clip.metadata, ...newMetadata } } : clip
+  const handleMetadataUpdate = useCallback(
+    (clipId: string, newMetadata: ClipMetadata) => {
+      setClips(prev =>
+        prev.map(clip =>
+          clip.id === clipId ? { ...clip, metadata: { ...clip.metadata, ...newMetadata } } : clip
+        )
       )
-    )
-  }, [])
+      // Have the picture of a moved cut ready before the library is shown again.
+      const path = clipsRef.current.find(clip => clip.id === clipId)?.path
+      if (path) void generateThumbnail(clipId, path, pictureCutMs(newMetadata))
+    },
+    [generateThumbnail]
+  )
 
   // Handle editing game tag
   const handleEditGame = useCallback((clip: ClipInfo) => {
@@ -2063,6 +2068,8 @@ export const Library: React.FC<LibraryProps> = ({
                 >
                   {rowClips.map((clip, index) => {
                     const clipIndex = rowIndex * cols + index
+                    const pictures = thumbnails[clip.id] ?? {}
+                    const picture = pictures[pictureCutMs(clip.metadata)]
                     return (
                       <ClipCard
                         key={clip.id}
@@ -2071,7 +2078,9 @@ export const Library: React.FC<LibraryProps> = ({
                         viewMode={libraryState.viewMode}
                         formatFileSize={formatFileSize}
                         formatDate={formatDate}
-                        thumbnailUrl={thumbnails[clip.id]}
+                        // Until the picture of a new cut is ready, an older one does.
+                        thumbnailUrl={picture ?? Object.values(pictures)[0]}
+                        isThumbnailCurrent={Boolean(picture)}
                         metadata={metadata[clip.id]}
                         isSelected={selectedClipIds.has(clip.id)}
                         showSelection={selectionActive}

@@ -1,7 +1,8 @@
 import { useState, useCallback, useEffect } from 'react'
 
+// The pictures of each clip, by the cut they show. 0 is the beginning of the clip.
 interface ThumbnailCache {
-  [clipId: string]: string
+  [clipId: string]: { [cutMs: number]: string }
 }
 
 interface UseThumbnailsReturn {
@@ -9,6 +10,7 @@ interface UseThumbnailsReturn {
   generateThumbnail: (
     clipId: string,
     videoPath: string,
+    cutMs: number,
     force?: boolean
   ) => Promise<string | undefined>
   isLoading: boolean
@@ -58,28 +60,33 @@ export const useThumbnails = (): UseThumbnailsReturn => {
   }, [])
 
   const generateThumbnail = useCallback(
-    async (clipId: string, videoPath: string, force = false): Promise<string | undefined> => {
+    async (
+      clipId: string,
+      videoPath: string,
+      cutMs: number,
+      force = false
+    ): Promise<string | undefined> => {
       // Return cached thumbnail immediately if available - NO IPC CALL
       if (force) delete globalThumbnailCache[clipId]
-      if (globalThumbnailCache[clipId]) {
-        return globalThumbnailCache[clipId]
-      }
+      const cached = globalThumbnailCache[clipId]?.[cutMs]
+      if (cached) return cached
 
       // Skip if already loading
-      if (globalLoadingSet.has(clipId)) {
+      const loadingKey = `${clipId}/${cutMs}`
+      if (globalLoadingSet.has(loadingKey)) {
         return undefined
       }
 
       // Mark as loading
-      globalLoadingSet.add(clipId)
+      globalLoadingSet.add(loadingKey)
 
       try {
         // Only make IPC call if not cached
-        const generatedUrl = await window.electronAPI.generateThumbnail(clipId, videoPath)
+        const generatedUrl = await window.electronAPI.generateThumbnail(clipId, videoPath, cutMs)
         const thumbnailUrl = force ? `${generatedUrl}?v=${Date.now()}` : generatedUrl
 
         // Store in global cache
-        globalThumbnailCache[clipId] = thumbnailUrl
+        globalThumbnailCache[clipId] = { ...globalThumbnailCache[clipId], [cutMs]: thumbnailUrl }
 
         // Remove from failed set if it was there
         globalFailedSet.delete(clipId)
@@ -96,7 +103,7 @@ export const useThumbnails = (): UseThumbnailsReturn => {
         globalFailedSet.add(clipId)
         return undefined
       } finally {
-        globalLoadingSet.delete(clipId)
+        globalLoadingSet.delete(loadingKey)
       }
     },
     []

@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-22
+
+### Changed
+
+- **Library previews show your cut:** pictures and hover previews of a trimmed clip start where the cut starts, and the preview repeats the cut only. Clips without a cut look as before.
+
+### Fixed
+
+- Double-clicking the tray icon, or opening ClipVault again while it was starting, opened two windows.
+- A clip that was tagged or marked as a favorite in the editor had no hover preview afterwards.
+
 ## [2.1.0] - 2026-12-22
 
 ### Added

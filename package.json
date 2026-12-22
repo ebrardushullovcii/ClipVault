@@ -1,6 +1,6 @@
 {
   "name": "clipvault",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Lightweight game clipping tool",
   "author": "ClipVault Team",
   "license": "GPL-2.0-or-later",
@@ -36,7 +36,8 @@
     "format:check": "npm run ui:format:check",
     "guardrails": "node --test scripts/guardrails.test.mjs scripts/package-guard.test.mjs",
     "test:encoders": "node --test scripts/encoder-select.test.mjs ui/tests/exportEncoders.test.mjs ui/tests/exportSize.test.mjs",
-    "test": "npm run guardrails && npm run test:encoders && npm run ui:test",
+    "test:library": "node --test ui/tests/clipCut.test.mjs",
+    "test": "npm run guardrails && npm run test:encoders && npm run test:library && npm run ui:test",
     "ui:dev": "npm --prefix ui run dev",
     "ui:build": "npm --prefix ui run build",
     "ui:build:react": "npm --prefix ui run build:react",

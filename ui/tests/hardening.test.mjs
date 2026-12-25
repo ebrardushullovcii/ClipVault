@@ -1,0 +1,364 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { link, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, sep } from 'node:path'
+import { createRequire } from 'node:module'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { buildSync } from 'esbuild'
+
+const require = createRequire(import.meta.url)
+const source = file => fileURLToPath(new URL('../src/main/' + file + '.ts', import.meta.url))
+const bundle = file =>
+  buildSync({
+    entryPoints: [source(file)],
+    bundle: true,
+    write: false,
+    platform: 'node',
+    external: ['electron', 'fluent-ffmpeg', './recorder'],
+    format: 'cjs',
+    treeShaking: false,
+  }).outputFiles[0].text
+
+// Register the actual IPC handlers without running app.whenReady, a recorder or any subprocess.
+const code = bundle('main')
+async function setup(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'clipvault-ipc-'))
+  t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }))
+  const root = join(dir, 'videos', 'ClipVault')
+  await mkdir(root, { recursive: true })
+  const app = Object.assign(new EventEmitter(), {
+    getPath: key => (key === 'userData' ? dir : join(dir, key)),
+    getAppPath: () => dir,
+    getVersion: () => 'test',
+    commandLine: { hasSwitch: () => false },
+    requestSingleInstanceLock: () => true,
+    whenReady: () => new Promise(() => {}),
+    exit: value => {
+      app.exitCode = value
+    },
+  })
+  const handlers = new Map()
+  const ipcMain = Object.assign(new EventEmitter(), {
+    handle: (name, listener) => handlers.set(name, listener),
+  })
+  class BrowserWindow extends EventEmitter {
+    constructor(options) {
+      super()
+      this.options = options
+      this.visible = options.show
+      this.webContents = Object.assign(new EventEmitter(), {
+        mainFrame: {},
+        setWindowOpenHandler: handler => {
+          this.open = handler
+        },
+      })
+    }
+    loadFile() {}
+    loadURL() {}
+    setMenu() {}
+    isDestroyed() {
+      return false
+    }
+    isMinimized() {
+      return true
+    }
+    isVisible() {
+      return this.visible
+    }
+    hide() {
+      this.visible = false
+    }
+    show() {
+      this.visible = true
+    }
+    focus() {}
+  }
+  const electron = {
+    app,
+    ipcMain,
+    BrowserWindow,
+    clipboard: { writeText: t.mock.fn() },
+    shell: { openPath: t.mock.fn(async () => '') },
+    nativeImage: { createEmpty: () => ({}) },
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: value => Buffer.from('encrypted:' + value),
+      decryptString: buffer => buffer.toString().slice('encrypted:'.length),
+    },
+    protocol: { registerSchemesAsPrivileged() {} },
+    Menu: { setApplicationMenu() {} },
+  }
+  const proc = Object.assign(new EventEmitter(), {
+    env: { APPDATA: dir },
+    argv: ['node', join(dir, 'main.js')],
+    resourcesPath: dir,
+    execPath: 'node',
+  })
+  const load = id => {
+    if (id === 'electron') return electron
+    if (id === './recorder') return { setStartWithWindows: async () => async () => {} }
+    if (id === 'fluent-ffmpeg') return {}
+    return require(id)
+  }
+  const api = new Function(
+    'require',
+    'process',
+    'console',
+    '__dirname',
+    code +
+      '\nreturn { createWindow, migrateMetadata, migrateLegacyCredentials, persistNormalizedSettings, validateExportSharePath, preview: () => exportPreview?.window, window: () => mainWindow }'
+  )(load, proc, { log() {}, warn() {}, error() {} }, dir)
+  await api.createWindow()
+  const win = api.window()
+  const sender = win.webContents
+  const invoke = (name, ...args) =>
+    handlers.get(name)({ sender, senderFrame: sender.mainFrame }, ...args)
+  return { ...api, app, proc, dir, root, win, invoke, handlers, electron }
+}
+
+test('video, probe and export IPC reject traversal, devices, other folders and non-MP4s', async t => {
+  const { root, dir, invoke, handlers, win } = await setup(t)
+  const name = "game #1's 50%.mp4"
+  const clipPath = join(root, name)
+  await writeFile(clipPath, '')
+  await writeFile(join(dir, 'outside.mp4'), '')
+  const valid = await invoke('video:getFileUrl', name)
+  assert.equal(valid.url, pathToFileURL(clipPath).href)
+  const exportClip = (path, exportFilename) =>
+    invoke('editor:exportClip', {
+      clipPath: path,
+      exportFilename,
+      trimStart: 0,
+      trimEnd: 1,
+    })
+  for (const bad of [
+    '../outside.mp4',
+    '..\\outside.mp4',
+    'C:\\game.mp4',
+    'con.mp4',
+    'AUX.foo.mp4',
+    'bad:ads.mp4',
+    '.mp4',
+    'bad..mp4',
+    'bad .mp4',
+    'file.exe',
+    'game.mp4\0.mp4',
+    clipPath,
+    null,
+  ]) {
+    const result = await invoke('video:getFileUrl', bad)
+    assert.match(result.error, /Invalid (MP4|clip)/)
+    assert.match((await exportClip(clipPath, bad)).error, /Invalid (MP4|clip)/)
+  }
+  for (const path of [
+    join(dir, 'outside.mp4'),
+    root + sep + '..' + sep + 'videos' + sep + name,
+    'https://example.org/video.mp4',
+    join(root, 'child', name),
+  ]) {
+    await assert.rejects(invoke('clips:getVideoMetadata', path), /Invalid/)
+    assert.match((await exportClip(path, 'result.mp4')).error, /Invalid/)
+  }
+  await symlink(dir, join(root, 'exported-clips'), 'junction')
+  assert.match((await exportClip(clipPath, 'result.mp4')).error, /Invalid library folder/)
+  await assert.rejects(
+    handlers.get('video:getFileUrl')({ sender: win.webContents, senderFrame: {} }, name),
+    /unexpected frame/
+  )
+  win.webContents.mainFrame = null
+  await assert.rejects(invoke('video:getFileUrl', name), /unexpected frame/)
+  assert.ok(
+    ![...handlers.keys()].some(key => key.startsWith('social:') || key === 'system:openExternal')
+  )
+})
+
+test('preview revalidates a junction-backed export and only acts for its main frame', async t => {
+  const { root, dir, invoke, handlers, electron, preview, validateExportSharePath } = await setup(t)
+  const alias = join(dir, 'alias')
+  await symlink(dirname(root), alias, 'junction')
+  const library = join(alias, 'ClipVault')
+  await mkdir(join(dir, 'ClipVault'))
+  await writeFile(join(dir, 'ClipVault', 'settings.json'), JSON.stringify({ output_path: library }))
+  const folder = join(library, 'exported-clips')
+  await mkdir(folder)
+  const file = join(folder, 'test #1.mp4')
+  await writeFile(file, '')
+  const first = await validateExportSharePath(file)
+  assert.deepEqual(first, { valid: true, filePath: await realpath(file) })
+  assert.deepEqual(await validateExportSharePath(first.filePath), first)
+  assert.deepEqual(await invoke('export:showPreview', file), { success: true })
+  const sender = preview().webContents
+  sender.startDrag = t.mock.fn()
+  const action = (channel, senderFrame = sender.mainFrame) =>
+    handlers.get('export:' + channel)({ sender, senderFrame })
+  for (const channel of ['copyPath', 'openFolder', 'startDrag']) {
+    assert.equal(await invoke('export:' + channel), false)
+    assert.equal(await action(channel, {}), false)
+    assert.equal(await action(channel, null), false)
+    assert.equal(await action(channel), true)
+  }
+  assert.equal(electron.clipboard.writeText.mock.calls[0].arguments[0], first.filePath)
+  assert.equal(electron.shell.openPath.mock.calls[0].arguments[0], dirname(first.filePath))
+  assert.equal(sender.startDrag.mock.calls[0].arguments[0].file, first.filePath)
+  electron.shell.openPath.mock.mockImplementation(async () => 'Folder unavailable')
+  assert.equal(await action('openFolder'), false)
+  await link(file, join(dir, 'another.mp4'))
+  assert.equal(await action('copyPath'), false)
+  await rm(file)
+  assert.equal(await action('copyPath'), false)
+  assert.equal(electron.clipboard.writeText.mock.callCount(), 1)
+  await writeFile(file, '')
+  preview().emit('closed')
+  assert.equal(await action('copyPath'), false)
+})
+
+test('legacy migration validates both names before reading, merging or unlinking', async t => {
+  const { root, dir, migrateMetadata } = await setup(t)
+  for (const id of ['', '..', '../x', '..\\x', 'COM1', 'name.', 'x:y', 'bad ']) {
+    await assert.rejects(migrateMetadata(root, id + '.clipvault.json'), /Invalid clip ID/)
+  }
+  const folder = join(root, 'clips-metadata')
+  const file = 'a.clipvault.json.b.clipvault.json'
+  const sourcePath = join(root, file)
+  const dest = join(folder, 'a.clipvault.json.b.json')
+  await writeFile(sourcePath, '{"favorite":true}')
+  await symlink(dir, folder, 'junction')
+  await assert.rejects(migrateMetadata(root, file), /Invalid library folder/)
+  await rm(folder, { recursive: true })
+  await mkdir(folder)
+  await writeFile(dest, '{"favorite":false,"game":"ok"}')
+  await migrateMetadata(root, file)
+  assert.deepEqual(JSON.parse(await readFile(dest)), { favorite: true, game: 'ok' })
+  await assert.rejects(readFile(sourcePath), { code: 'ENOENT' })
+})
+
+test('settings use Videos by default, keep user paths and never bridge legacy secrets', async t => {
+  const { root, dir, invoke, persistNormalizedSettings } = await setup(t)
+  assert.equal((await invoke('settings:get')).output_path, root)
+  const folder = join(dir, 'ClipVault')
+  await mkdir(folder)
+  const path = join(folder, 'settings.json')
+  const social = { discord: { webhook_url: 'private' } }
+  await writeFile(path, JSON.stringify({ output_path: dir, social }))
+  const settings = await invoke('settings:get')
+  assert.equal(settings.output_path, dir)
+  assert.equal('social' in settings, false)
+  await persistNormalizedSettings({ ...settings, social: { injected: true } })
+  const saved = JSON.parse(await readFile(path))
+  assert.equal(saved.output_path, dir)
+  assert.deepEqual(saved.social, social)
+})
+
+test('legacy YouTube credentials are secured before either settings copy is sanitized', async t => {
+  const { dir, invoke, electron, migrateLegacyCredentials, persistNormalizedSettings } =
+    await setup(t)
+  const folder = join(dir, 'ClipVault')
+  await mkdir(folder)
+  const path = join(folder, 'settings.json')
+  const securePath = join(folder, 'settings.secure.json')
+  const preferences = { client_id: 'public', default_privacy: 'private' }
+  const youtube = {
+    ...preferences,
+    client_secret: 'secret',
+    refresh_token: 'refresh',
+    access_token: 'access',
+  }
+  const original = JSON.stringify({ social: { youtube } })
+  await writeFile(path, original)
+  await writeFile(path + '.backup', original)
+  const settings = await invoke('settings:get')
+  assert.equal('social' in settings, false)
+
+  const storage = electron.safeStorage
+  storage.isEncryptionAvailable = () => false
+  await assert.rejects(migrateLegacyCredentials(), /storage unavailable/)
+  storage.isEncryptionAvailable = () => true
+  await mkdir(securePath + '.partial')
+  await assert.rejects(migrateLegacyCredentials())
+  for (const file of [path, path + '.backup']) assert.equal(await readFile(file, 'utf8'), original)
+  // Secure storage failure must not block unrelated settings or duplicate secrets.
+  assert.deepEqual(await invoke('settings:setStartup', true), { success: true })
+  const updated = JSON.parse(await readFile(path))
+  assert.equal(updated.ui.start_with_windows, true)
+  assert.deepEqual(updated.social.youtube, youtube)
+  assert.equal(await readFile(path + '.backup', 'utf8'), original)
+  await rm(securePath + '.partial', { recursive: true })
+  await migrateLegacyCredentials()
+  for (const file of [path, path + '.backup']) {
+    assert.deepEqual(JSON.parse(await readFile(file)).social.youtube, preferences)
+  }
+  const secure = JSON.parse(await readFile(securePath))
+  assert.equal(secure.version, 1)
+  assert.equal(secure.provider, 'youtube')
+  assert.equal(storage.decryptString(Buffer.from(secure.clientSecret, 'base64')), 'secret')
+  assert.equal(storage.decryptString(Buffer.from(secure.refreshToken, 'base64')), 'refresh')
+  assert.equal(storage.decryptString(Buffer.from(secure.accessToken, 'base64')), 'access')
+
+  // A stale backup alone must not replace the already secured token.
+  await writeFile(path + '.backup', original.replace('refresh"', 'old"'))
+  await persistNormalizedSettings(settings)
+  assert.deepEqual(JSON.parse(await readFile(securePath)), secure)
+  for (const file of [path, path + '.backup']) {
+    assert.deepEqual(JSON.parse(await readFile(file)).social.youtube, preferences)
+  }
+})
+
+test('close during startup stays hidden after readiness and the former two-second timeout', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { win, proc, app, dir } = await setup(t)
+  assert.equal(win.options.webPreferences.sandbox, true)
+  assert.equal(win.open().action, 'deny')
+  for (const name of ['will-navigate', 'will-redirect', 'will-attach-webview']) {
+    let prevented = false
+    win.webContents.emit(name, {
+      preventDefault: () => {
+        prevented = true
+      },
+    })
+    assert.ok(prevented)
+  }
+  assert.equal(win.visible, true)
+  win.emit('close', { preventDefault() {} })
+  win.emit('ready-to-show')
+  t.mock.timers.tick(2500)
+  assert.equal(win.visible, false)
+  proc.emit('uncaughtException', new Error('fatal'))
+  assert.equal(app.exitCode, 1)
+  assert.match(await readFile(join(dir, 'fatal.log'), 'utf8'), /Error: fatal/)
+})
+
+test('recorder watch coalesces bursts and releases the watcher, debounce and poll', t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  let signal,
+    reads = 0,
+    closed = 0
+  const fs = {
+    mkdirSync() {},
+    watch: (_, notify) => {
+      signal = notify
+      return Object.assign(new EventEmitter(), { close: () => closed++ })
+    },
+    readFileSync: () => {
+      reads++
+      return '{}'
+    },
+  }
+  const module = { exports: {} }
+  new Function('module', 'require', 'process', bundle('recorder'))(
+    module,
+    id => (id === 'fs' ? fs : require(id)),
+    { env: {}, kill() {} }
+  )
+  const stop = module.exports.watchRecorderStatus(() => {})
+  signal()
+  signal()
+  t.mock.timers.tick(105)
+  assert.equal(reads, 1)
+  signal()
+  stop()
+  t.mock.timers.tick(10000)
+  assert.equal(closed, 1)
+  assert.equal(reads, 1)
+})

@@ -1,7 +1,14 @@
 // Checks how an export is fitted under a size limit.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { isAtFloor, longestDuration, planBitrate, stepDown } from '../src/main/exportSize.ts'
+import {
+  exportPercent,
+  exportVideoFilters,
+  isAtFloor,
+  longestDuration,
+  planBitrate,
+  stepDown,
+} from '../src/main/exportSize.ts'
 
 const MB = 1024 * 1024
 
@@ -63,4 +70,29 @@ test('the picture steps down gradually and never up', () => {
   assert.deepEqual(ladder({ height: 1080, fps: 30 }), ['720p30', '480p30', '360p30'])
   assert.deepEqual(ladder({ height: 720, fps: 30 }), ['480p30', '360p30'])
   assert.deepEqual(ladder({ height: 360, fps: 24 }), [])
+})
+
+test('size retries scale once, retaining the chosen canvas and aspect ratio', () => {
+  const requested = { height: 1080, fps: 60 }
+  const smaller = stepDown(requested)
+  const filters = exportVideoFilters(requested, smaller, '1920x1080').join(',')
+  assert.equal(
+    filters,
+    'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2'
+  )
+  assert.deepEqual(exportVideoFilters(requested, smaller), ['scale=-2:720'])
+  assert.deepEqual(exportVideoFilters(requested, requested), [])
+  assert.throws(
+    () => exportVideoFilters(requested, requested, '1920x1080x1'),
+    /Invalid export resolution/
+  )
+  assert.deepEqual(exportVideoFilters(requested, { height: 1080, fps: 30 }), ['fps=30'])
+})
+
+test('export progress uses trimmed duration, clamps and falls back for missing time', () => {
+  assert.equal(exportPercent('00:00:02.50', 5, 1), 50)
+  assert.equal(exportPercent('00:00:06.50', 5), 100)
+  assert.equal(exportPercent('N/A', 5, 35), 35)
+  assert.equal(exportPercent('   ', 5, 35), 35)
+  assert.equal(exportPercent(undefined, 5, 35), 35)
 })

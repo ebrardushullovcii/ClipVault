@@ -49,7 +49,12 @@ if (process.versions.electron) {
         show: false,
         width: 1200,
         height: 900,
-        webPreferences: { backgroundThrottling: false },
+        webPreferences: {
+          sandbox: true,
+          contextIsolation: true,
+          webSecurity: false,
+          backgroundThrottling: false,
+        },
       })
       window.setIgnoreMouseEvents(true)
       window.showInactive()
@@ -117,10 +122,12 @@ if (process.versions.electron) {
             ),
           },
         })
+        const page = await fs.readFile(path.join(__dirname, '../index.html'), 'utf8')
+        const csp = page.match(/<meta http-equiv="Content-Security-Policy"[^>]+>/)[0]
         await fs.writeFile(
           path.join(scratch, 'index.html'),
           `<!doctype html>
-        <html><body><div id="root"></div><script src="./renderer.js"></script></body></html>`
+        <html><head>${csp}</head><body><div id="root"></div><script src="./renderer.js"></script></body></html>`
         )
         const result = await new Promise((resolve, reject) => {
           const env = { ...process.env }

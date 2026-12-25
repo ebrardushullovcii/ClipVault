@@ -8,8 +8,8 @@ const asar = require('../node_modules/@electron/asar')
 const { verifyRuntimeDependencies } = require('../build/afterPack.cjs')
 
 test('packaged load check rejects a missing transitive module and accepts a complete tree', async () => {
-  const electron = process.env.CLIPVAULT_ELECTRON
-  assert.ok(electron, 'Set CLIPVAULT_ELECTRON to an existing Electron executable')
+  const electron = process.env.CLIPVAULT_ELECTRON || require('electron')
+  await fs.mkdir(path.resolve(__dirname, '../../.cache'), { recursive: true })
   // Place fixtures under the repo deliberately: the broken archive must not
   // silently load isexe from the working development install.
   const scratch = await fs.mkdtemp(path.resolve(__dirname, '../../.cache/runtime-probe-'))

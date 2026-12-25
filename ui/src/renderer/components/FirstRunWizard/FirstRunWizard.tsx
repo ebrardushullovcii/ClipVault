@@ -5,8 +5,6 @@ import { getQualityPresetId, qualityPresetIds, qualityPresets } from '../../cons
 import { hotkeyFromEvent } from '../../utils/hotkey'
 import { encoderChoices } from '../../utils/encoders'
 
-// Fallback only — the actual default comes from main process via initialSettings.output_path
-const DEFAULT_CLIPS_PATH = 'C:\\Videos\\ClipVault'
 const DEFAULT_VIDEO: AppSettings['video'] = {
   width: 1920,
   height: 1080,
@@ -134,7 +132,7 @@ const WizardHotkeyInput: React.FC<{
 }
 
 const normalizeSettings = (value: AppSettings): AppSettings => {
-  const outputPath = value.output_path?.trim() ? value.output_path.trim() : DEFAULT_CLIPS_PATH
+  const outputPath = value.output_path.trim()
   const video = { ...DEFAULT_VIDEO, ...(value.video ?? {}) }
   const audio = { ...DEFAULT_AUDIO, ...(value.audio ?? {}) }
   const ui = value.ui ?? {}
@@ -459,7 +457,7 @@ export const FirstRunWizard: React.FC<FirstRunWizardProps> = ({
                       onClick={() =>
                         setSettings(prev => ({
                           ...prev,
-                          output_path: initialSettings.output_path || DEFAULT_CLIPS_PATH,
+                          output_path: initialSettings.output_path,
                         }))
                       }
                       className="rounded-lg border border-border px-4 py-2 text-sm font-medium text-text-muted transition-colors hover:border-accent-primary hover:text-accent-primary"

@@ -182,23 +182,6 @@ export interface AppSettings {
     backend_mode?: string
     single_instance?: boolean
   }
-  social?: {
-    discord?: {
-      webhook_url?: string
-      default_message_template?: string
-    }
-    youtube?: {
-      auth_mode?: 'managed' | 'custom'
-      client_id?: string
-      client_secret?: string
-      channel_id?: string
-      channel_title?: string
-      default_privacy?: 'private' | 'unlisted' | 'public'
-      default_title_template?: string
-      default_description?: string
-      default_tags?: string[]
-    }
-  }
 }
 
 export type ExportCodec = 'h264' | 'av1'
@@ -255,7 +238,6 @@ export interface AudioDeviceInfo {
 }
 
 export interface DialogAPI {
-  save: (options: Electron.SaveDialogOptions) => Promise<Electron.SaveDialogReturnValue>
   openFolder: () => Promise<Electron.OpenDialogReturnValue>
   openExecutable: () => Promise<Electron.OpenDialogReturnValue>
 }
@@ -263,7 +245,6 @@ export interface DialogAPI {
 export interface EditorAPI {
   exportClip: (params: ExportParams) => Promise<ExportResult>
   trimInPlace: (params: TrimInPlaceParams) => Promise<TrimInPlaceResult>
-  saveState: (clipId: string, state: EditorState) => Promise<boolean>
   loadState: (clipId: string) => Promise<EditorState | null>
 }
 
@@ -308,7 +289,6 @@ export interface ElectronAPI {
   getClipPaths: () => Promise<string[]>
   getClip: (clipId: string) => Promise<ClipInfo | null>
   saveClipMetadata: (clipId: string, metadata: ClipMetadata) => Promise<boolean>
-  getClipMetadata: (clipId: string) => Promise<ClipMetadata | null>
   deleteClip: (clipId: string) => Promise<{ success: boolean }>
   /** `cutMs` is where the picture is taken; 0 is the beginning of the clip. */
   generateThumbnail: (
@@ -330,54 +310,7 @@ export interface ElectronAPI {
     filename: string
   ) => Promise<{ success: boolean; url?: string; path?: string; error?: string }>
   showExportPreview: (filePath: string) => Promise<{ success: boolean; error?: string }>
-  openExternal: (url: string) => Promise<{ success: boolean; error?: string }>
-  social: {
-    testDiscordWebhook: (webhookUrl: string) => Promise<{ success: boolean; error?: string }>
-    youtubeGetProviderInfo: () => Promise<{
-      success: boolean
-      error?: string
-      managedAvailable: boolean
-      activeMode: 'managed' | 'custom'
-      recommendedMode: 'managed' | 'custom'
-    }>
-    youtubeStartDeviceAuth: (params: {
-      mode?: 'managed' | 'custom'
-      clientId?: string
-      clientSecret?: string
-    }) => Promise<{
-      success: boolean
-      error?: string
-      mode?: 'managed' | 'custom'
-      deviceCode?: string
-      userCode?: string
-      verificationUrl?: string
-      expiresInSeconds?: number
-      intervalSeconds?: number
-    }>
-    youtubePollDeviceAuth: (params: { deviceCode: string }) => Promise<{
-      success: boolean
-      pending?: boolean
-      intervalSeconds?: number
-      error?: string
-      mode?: 'managed' | 'custom'
-      channelId?: string
-      channelTitle?: string
-    }>
-    youtubeDisconnect: () => Promise<{ success: boolean; error?: string }>
-  }
-  cleanupOrphanedCache: () => Promise<{ deletedCount: number; errors: string[] }>
-  getCacheStats: () => Promise<{
-    thumbnailCount: number
-    thumbnailSize: number
-    audioCount: number
-    audioSize: number
-    totalSize: number
-    thumbnailSizeFormatted: string
-    audioSizeFormatted: string
-    totalSizeFormatted: string
-  } | null>
   openClipsFolder: () => Promise<void>
-  showSaveDialog: (options: Electron.SaveDialogOptions) => Promise<Electron.SaveDialogReturnValue>
   dialog: DialogAPI
   editor: EditorAPI
   getGamesDatabase: () => Promise<{

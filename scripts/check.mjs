@@ -21,9 +21,11 @@ const cached = name =>
   quick ? ['--cache', '--cache-strategy', 'content', '--cache-location', join(cache, name)] : []
 const tests = ['scripts', 'ui/tests'].flatMap(dir =>
   readdirSync(join(root, dir))
+    // Electron fixtures run separately under npm test, including the real-time playback test.
     .filter(
       file =>
-        file.endsWith('.test.mjs') || (dir === 'ui/tests' && file === 'streamingAudio.test.cjs')
+        file.endsWith('.test.mjs') ||
+        (dir === 'ui/tests' && ['streamingAudio.test.cjs', 'libraryServices.test.cjs'].includes(file))
     )
     .map(file => join(dir, file))
 )

@@ -7,13 +7,14 @@
 //   node seed-library.mjs --unlive   # move it back out
 import { copyFile, mkdir, writeFile, rm, rename } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const OUT = join(here, '..', '.out')
-const SOURCE = process.env.CLIPVAULT_SOURCE || 'D:\\Clips\\ClipVault'
+const SOURCE = process.env.CLIPVAULT_SOURCE || join(homedir(), 'Videos', 'ClipVault')
 const clipsDir = join(OUT, 'clips')
 
 // Newest first. `ago` is hours before the capture "now" (2026-09-28 23:30 local).

@@ -1,5 +1,5 @@
 // Screenshots a landing page for review (desktop viewport, desktop full page, phone full page).
-//   node shoot.mjs 01-broadcast        -> ../.out/site-shots/01-broadcast-{desktop,full,mobile}.png
+//   node shoot.mjs 08-thread        -> ../.out/site-shots/08-thread-{desktop,full,mobile}.png
 import { chromium } from '../capture/node_modules/playwright-core/index.mjs'
 import { mkdirSync } from 'node:fs'
 import { join, dirname } from 'node:path'

@@ -2,6 +2,7 @@ export const exportPreviewTemplate = `<!DOCTYPE html>
 <html>
 <head>
   <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src clipvault:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
   <style>
     * { box-sizing: border-box; }
     body { margin: 0; padding: 20px; background: #1a1a1a; color: white; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; overflow-y: auto; }
@@ -27,43 +28,8 @@ export const exportPreviewTemplate = `<!DOCTYPE html>
     <p>Drag from here to share the file anywhere</p>
   </div>
   <div class="actions">
-    <button class="btn" onclick="copyPath(this)">Copy Path</button>
-    <button class="btn btn-primary" onclick="openFolder(this)">Open Folder</button>
+    <button class="btn" id="copyPath">Copy Path</button>
+    <button class="btn btn-primary" id="openFolder">Open Folder</button>
   </div>
-  <script>
-    const api = window.exportPreviewAPI;
-    const filePath = '{{ESCAPED_FILE_PATH}}';
-
-    function flashButton(buttonEl, text) {
-      if (!buttonEl) return;
-      const originalText = buttonEl.textContent;
-      buttonEl.textContent = text;
-      setTimeout(() => {
-        buttonEl.textContent = originalText;
-      }, 1500);
-    }
-
-    function copyPath(buttonEl) {
-      try {
-        api.copyPath(filePath);
-      } catch {
-        if (navigator.clipboard?.writeText) {
-          navigator.clipboard.writeText(filePath).catch(() => {});
-        }
-      }
-      flashButton(buttonEl, 'Copied!');
-    }
-
-    const dragHint = document.getElementById('dragHint');
-    dragHint.addEventListener('dragstart', (e) => {
-      e.preventDefault();
-      api.startDrag(filePath);
-    });
-
-    function openFolder(buttonEl) {
-      api.openFolder(filePath);
-      flashButton(buttonEl, 'Opened');
-    }
-  </script>
 </body>
 </html>`

@@ -26,8 +26,6 @@ interface UseVideoMetadataReturn {
     force?: boolean
   ) => Promise<VideoMetadata | undefined>
   seedMetadata: (clips: ClipInfo[]) => void
-  formatDuration: (seconds: number) => string
-  formatResolution: (width: number, height: number) => string
 }
 
 const cache = createBatchedCache<MetadataCache>({})
@@ -79,24 +77,9 @@ export const useVideoMetadata = (): UseVideoMetadataReturn => {
     []
   )
 
-  const formatDuration = (seconds: number): string => {
-    const mins = Math.floor(seconds / 60)
-    const secs = Math.floor(seconds % 60)
-    return `${mins}:${secs.toString().padStart(2, '0')}`
-  }
-
-  const formatResolution = (width: number, height: number): string => {
-    if (width >= 3840 && height >= 2160) return '4K'
-    if (width >= 1920 && height >= 1080) return '1080p'
-    if (width >= 1280 && height >= 720) return '720p'
-    return `${width}x${height}`
-  }
-
   return {
     metadata,
     fetchMetadata,
     seedMetadata,
-    formatDuration,
-    formatResolution,
   }
 }

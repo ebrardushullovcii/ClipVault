@@ -5,6 +5,9 @@ const fs = require('fs')
 
 const IMPORT_DIRECTORY = 1
 const EXPORT_DIRECTORY = 0
+const RESOURCE_DIRECTORY = 2
+const RT_VERSION = 16
+const FIXED_INFO = Buffer.from([0xbd, 0x04, 0xef, 0xfe])
 const DELAY_IMPORT_DIRECTORY = 13
 
 function readCString(buffer, offset) {
@@ -12,6 +15,47 @@ function readCString(buffer, offset) {
   let end = offset
   while (end < buffer.length && buffer[end] !== 0) end += 1
   return buffer.toString('latin1', offset, end)
+}
+
+// Resource directory links are relative to the directory root, whereas the
+// final data entry contains an RVA. Follow just type -> name -> language.
+// Unusual layouts fall back to the original scan instead of rejecting the PE.
+function versionResource(buffer, sections, { rva, size }) {
+  if (!rva || size < 16) return null
+  const section = sections.find(
+    s => rva >= s.virtualAddress && rva + size <= s.virtualAddress + s.rawSize
+  )
+  if (!section) return null
+  const start = section.rawOffset + rva - section.virtualAddress
+  if (start + size > buffer.length) return null
+  const resources = buffer.subarray(start, start + size)
+
+  // The high bit marks a subdirectory. Name and language entries are
+  // normally unique, so take the first one as the old scan did.
+  function child(at, directory, id) {
+    if (at + 16 > size) return null
+    const count = resources.readUInt16LE(at + 12) + resources.readUInt16LE(at + 14)
+    const end = at + 16 + count * 8
+    if (end > size) return null
+    for (let entry = at + 16; entry < end; entry += 8) {
+      if (id !== undefined && resources.readUInt32LE(entry) !== id) continue
+      const link = resources.readUInt32LE(entry + 4)
+      if (Boolean(link & 0x80000000) !== directory) return null
+      return link & 0x7fffffff
+    }
+    return null
+  }
+
+  const type = child(0, true, RT_VERSION)
+  if (type === null) return null
+  const name = child(type, true)
+  if (name === null) return null
+  const data = child(name, false)
+  if (data === null || data + 16 > size) return null
+  const offset = resources.readUInt32LE(data) - rva
+  const length = resources.readUInt32LE(data + 4)
+  if (offset < 0 || offset + length > size) return null
+  return resources.subarray(offset, offset + length)
 }
 
 function parsePe(buffer) {
@@ -128,10 +172,15 @@ function parsePe(buffer) {
 
   // File version from the version resource (VS_FIXEDFILEINFO), if present.
   let fileVersion = null
-  const fixedInfo = buffer.indexOf(Buffer.from([0xbd, 0x04, 0xef, 0xfe]))
-  if (fixedInfo >= 0 && fixedInfo + 16 <= buffer.length) {
-    const high = buffer.readUInt32LE(fixedInfo + 8)
-    const low = buffer.readUInt32LE(fixedInfo + 12)
+  let source = versionResource(buffer, sections, directory(RESOURCE_DIRECTORY))
+  let fixedInfo = source?.indexOf(FIXED_INFO) ?? -1
+  if (fixedInfo < 0 || fixedInfo + 16 > source.length) {
+    source = buffer
+    fixedInfo = buffer.indexOf(FIXED_INFO)
+  }
+  if (fixedInfo >= 0 && fixedInfo + 16 <= source.length) {
+    const high = source.readUInt32LE(fixedInfo + 8)
+    const low = source.readUInt32LE(fixedInfo + 12)
     fileVersion = [high >>> 16, high & 0xffff, low >>> 16, low & 0xffff]
   }
 

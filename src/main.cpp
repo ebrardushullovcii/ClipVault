@@ -230,8 +230,10 @@ void show_save_result()
     const std::string folder = result.path.substr(0, slash);
     std::string expected = config.output_path();
     std::replace(expected.begin(), expected.end(), '/', '\\');
+    while (expected.size() > 2 && expected.back() == '\\') expected.pop_back();
     std::string actual = folder;
     std::replace(actual.begin(), actual.end(), '/', '\\');
+    while (actual.size() > 2 && actual.back() == '\\') actual.pop_back();
     if (_stricmp(actual.c_str(), expected.c_str()) != 0) {
         tray.show_notification("Clip saved somewhere else", expected + " is full or not available. The clip is in " + actual, true);
     } else if (config.ui().show_notifications) {
@@ -264,7 +266,12 @@ int run(HINSTANCE instance, const std::string& command_line)
     Logger::instance().initialize(paths::log_dir() + "\\recorder.log");
     LOG_INFO("ClipVault recorder starting from " + paths::exe_dir());
     install_crash_recovery(command_line);
-    if (recent_crashes()) LOG_WARNING("Starting again after a crash; see the crash report in " + paths::log_dir());
+    if (recent_crashes() || recent_hangs()) {
+        const char* kind = (recent_crashes() && recent_hangs()) ? "hang or crash"
+                         : (recent_hangs() ? "hang" : "crash");
+        LOG_WARNING(std::string("Starting again after a ") + kind +
+            "; see the crash report in " + paths::log_dir());
+    }
 
     const HANDLE shutdown = CreateEventW(nullptr, TRUE, FALSE, kShutdownEvent);
     if (shutdown) ResetEvent(shutdown); // The recorder we replaced may have left it set.
@@ -374,6 +381,12 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR arguments, int)
     if (has_option(command_line, "--list-audio-devices")) return list_audio_devices();
     if (has_option(command_line, "--list-audio-apps")) {
         std::cout << build_list_audio_apps_json() << std::endl;
+        return 0;
+    }
+    if (has_option(command_line, "--stopped-notice")) {
+        MessageBoxW(nullptr,
+            paths::to_wide("ClipVault stopped recording after repeated problems. Open ClipVault to start recording again.\n\nDetails are in " + paths::log_dir()).c_str(),
+            L"ClipVault stopped recording", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
         return 0;
     }
 

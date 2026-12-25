@@ -1,4 +1,5 @@
 #include "window_capture.h"
+#include "window_capture_async.h"
 #include "config.h"
 #include "logger.h"
 #include "obs_core.h"
@@ -23,6 +24,7 @@
 #include <cmath>
 #include <cwchar>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -60,8 +62,13 @@ using ABI::Windows::Foundation::IClosable;
 using ABI::Windows::Graphics::SizeInt32;
 
 constexpr float kRetrySeconds = 1.0f;
+constexpr float kStartTimeoutSeconds = 3.5f;
+constexpr float kStallRetrySeconds = 3.0f;
 constexpr float kCursorCheckSeconds = 0.2f;
 constexpr float kFreshFrameSeconds = 0.3f;
+constexpr int kMaxInFlightStarts = 1;
+
+std::atomic<int> g_in_flight_starts{0};
 
 // ---- Small helpers
 
@@ -129,9 +136,68 @@ bool load_obs_graphics(HMODULE module)
 
 // ---- The source
 
+struct CaptureSessionObjects {
+    IGraphicsCaptureItem* item = nullptr;
+    IDirect3DDevice* device = nullptr;
+    IDirect3D11CaptureFramePool* pool = nullptr;
+    IGraphicsCaptureSession* session = nullptr;
+    SizeInt32 pool_size{};
+    int buffer_count = 3;
+    bool hdr = false;
+    bool cursor_visible = true;
+    DWORD window_pid = 0;
+    HRESULT interval_hr = S_OK;
+
+    bool empty() const { return !item && !device && !pool && !session; }
+};
+
+void close_session_objects(CaptureSessionObjects& objects)
+{
+    close(objects.pool);
+    close(objects.session);
+    release(objects.device);
+    release(objects.item);
+}
+
+// Keeps the process-wide COM MTA alive so detached worker threads calling
+// RoUninitialize() can never tear down the apartment while an adopted WinRT
+// capture session is still active on the graphics thread.
+void pin_mta_apartment()
+{
+    static const bool pinned = [] {
+        using IncrementMta = HRESULT(WINAPI*)(void**);
+        HMODULE combase = GetModuleHandleW(L"combase.dll");
+        if (!combase) combase = LoadLibraryW(L"combase.dll");
+        if (!combase) return false;
+        const auto fn = reinterpret_cast<IncrementMta>(
+            reinterpret_cast<void*>(GetProcAddress(combase, "CoIncrementMTAUsage")));
+        void* cookie = nullptr;
+        return fn && SUCCEEDED(fn(&cookie));
+    }();
+    (void)pinned;
+}
+
+// Moves WinRT IClosable teardown off the libobs graphics thread and outside
+// obs_enter_graphics() so a slow DWM/RPC close cannot stall rendering.
+void close_session_async(CaptureSessionObjects& objects)
+{
+    if (objects.empty()) return;
+    CaptureSessionObjects moved = std::exchange(objects, {});
+    try {
+        std::thread([moved]() mutable {
+            const HRESULT ro = RoInitialize(RO_INIT_MULTITHREADED);
+            close_session_objects(moved);
+            if (SUCCEEDED(ro)) RoUninitialize();
+        }).detach();
+    } catch (...) {
+        close_session_objects(moved);
+    }
+}
+
 struct WindowCapture {
     obs_source_t* source = nullptr;
     HWND window = nullptr;
+    DWORD window_pid = 0; // Pinned at source creation so a recycled HWND is never captured
     bool cursor = true;
 
     // Read from any thread; 0 until there is a picture.
@@ -139,20 +205,16 @@ struct WindowCapture {
     std::atomic<uint32_t> height{0};
 
     // Graphics thread only.
-    IGraphicsCaptureItem* item = nullptr;
-    IDirect3DDevice* device = nullptr;
-    IDirect3D11CaptureFramePool* pool = nullptr;
-    IGraphicsCaptureSession* session = nullptr;
+    CaptureSessionObjects active;
+    AsyncSessionStarter<CaptureSessionObjects> starter;
     IDirect3D11CaptureFrame* frame = nullptr; // Being shown, so its buffer is not reused
     gs_texture_t* picture = nullptr;          // That frame's texture, owned by `buffers`
+    bool picture_hdr = false;                 // Retained with `picture` even after `active` closes
     std::vector<std::pair<ID3D11Texture2D*, gs_texture_t*>> buffers;
-    SizeInt32 pool_size{};
-    int buffer_count = 3;
-    bool hdr = false;
     uint32_t crop_x = 0;
     uint32_t crop_y = 0;
     bool was_showing = false;
-    bool cursor_visible = true;
+    bool logged_blocked_start = false;
     float retry_in = 0.0f;
     float cursor_check_in = 0.0f;
     float fresh_frame_in = 0.0f;
@@ -163,6 +225,7 @@ void forget_picture(WindowCapture& capture)
     capture.width = 0;
     capture.height = 0;
     capture.picture = nullptr;
+    capture.picture_hdr = false;
     release(capture.frame);
     for (auto& buffer : capture.buffers) {
         obs.gs_texture_destroy(buffer.second);
@@ -173,10 +236,8 @@ void forget_picture(WindowCapture& capture)
 
 void end_session(WindowCapture& capture)
 {
-    close(capture.pool);
-    close(capture.session);
-    release(capture.device);
-    release(capture.item);
+    capture.starter.cancel(close_session_async);
+    close_session_async(capture.active);
 }
 
 void stop_session(WindowCapture& capture)
@@ -196,85 +257,167 @@ double refresh_rate(HWND window)
     return mode.dmDisplayFrequency;
 }
 
-// Ask for every refresh. Beyond twice the usual recording rate more frames add
-// nothing, so very fast displays deliver every second or third one.
-void request_frame_rate(WindowCapture& capture)
-{
-    const double refresh = refresh_rate(capture.window);
-    const double every = std::max(1.0, std::floor(refresh / 120.0));
-    const double delivered = refresh / every;
-    // Room for what arrives between two recorded frames, plus the one on screen.
-    capture.buffer_count = std::clamp(static_cast<int>(delivered / ConfigManager::instance().video().fps) + 2, 3, 5);
+struct StartRequest {
+    HWND window = nullptr;
+    DWORD window_pid = 0;
+    ID3D11Device* d3d = nullptr; // AddRef'd for worker; worker always releases
+    bool hdr = false;
+    bool cursor = true;
+    int buffer_count = 3;
+    INT64 min_interval_ticks = 0;
+};
 
-    ISessionInterval* interval = nullptr;
-    if (FAILED(capture.session->QueryInterface(kIidSessionInterval, reinterpret_cast<void**>(&interval)))) return;
-    // Half a refresh short of the target, so it never waits for one more.
-    const HRESULT result = interval->put_MinUpdateInterval(static_cast<INT64>((every - 0.5) / refresh * 10000000.0));
-    if (FAILED(result)) LOG_WARNING("Window capture stays at Windows' default frame rate: " + hex(result));
-    interval->Release();
-}
-
-HRESULT create_pool(WindowCapture& capture)
+// Runs entirely on an MTA worker thread — never touches obs.*, WindowCapture,
+// ConfigManager, or Logger, and never holds obs_enter_graphics().
+HRESULT build_session_on_worker(const StartRequest& request, CaptureSessionObjects& out)
 {
-    static auto* pools = activation_factory<IDirect3D11CaptureFramePoolStatics2>(
-        L"Windows.Graphics.Capture.Direct3D11CaptureFramePool", __uuidof(IDirect3D11CaptureFramePoolStatics2));
-    if (!pools) return E_NOINTERFACE;
-    capture.hdr = obs.gs_is_monitor_hdr(MonitorFromWindow(capture.window, MONITOR_DEFAULTTONEAREST));
-    const auto format = capture.hdr ? DirectXPixelFormat_R16G16B16A16Float : DirectXPixelFormat_B8G8R8A8UIntNormalized;
-    return pools->CreateFreeThreaded(capture.device, format, capture.buffer_count, capture.pool_size, &capture.pool);
-}
+    out.hdr = request.hdr;
+    out.buffer_count = request.buffer_count;
+    out.cursor_visible = request.cursor;
+    out.window_pid = request.window_pid;
+    out.interval_hr = S_OK;
 
-HRESULT start_session(WindowCapture& capture)
-{
-    static auto* items = activation_factory<IGraphicsCaptureItemInterop>(
+    auto* items = activation_factory<IGraphicsCaptureItemInterop>(
         L"Windows.Graphics.Capture.GraphicsCaptureItem", kIidItemInterop);
     if (!items) return E_NOINTERFACE;
-    HRESULT result = items->CreateForWindow(capture.window, __uuidof(IGraphicsCaptureItem),
-        reinterpret_cast<void**>(&capture.item));
+    HRESULT result = items->CreateForWindow(request.window, __uuidof(IGraphicsCaptureItem),
+        reinterpret_cast<void**>(&out.item));
+    items->Release();
     if (FAILED(result)) return result;
-    result = capture.item->get_Size(&capture.pool_size);
-    if (FAILED(result)) return result;
-    if (capture.pool_size.Width <= 0 || capture.pool_size.Height <= 0) return E_PENDING;
 
-    // Buffers live on OBS's own device, which is what makes drawing them free.
+    result = out.item->get_Size(&out.pool_size);
+    if (FAILED(result)) return result;
+    if (out.pool_size.Width <= 0 || out.pool_size.Height <= 0) return E_PENDING;
+
     using CreateDevice = HRESULT(WINAPI*)(IDXGIDevice*, IInspectable**);
     static const auto create_device = reinterpret_cast<CreateDevice>(reinterpret_cast<void*>(
         GetProcAddress(GetModuleHandleW(L"d3d11.dll"), "CreateDirect3D11DeviceFromDXGIDevice")));
+    if (!create_device || !request.d3d) return E_NOINTERFACE;
+
     IDXGIDevice* dxgi = nullptr;
     IInspectable* wrapper = nullptr;
-    auto* d3d = static_cast<ID3D11Device*>(obs.gs_get_device_obj());
-    if (!create_device || !d3d) return E_NOINTERFACE;
-    // Windows works on the device from threads of its own while capturing.
-    ID3D11Multithread* threads = nullptr;
-    if (SUCCEEDED(d3d->QueryInterface(__uuidof(ID3D11Multithread), reinterpret_cast<void**>(&threads)))) {
-        threads->SetMultithreadProtected(TRUE);
-        threads->Release();
-    }
-    result = d3d->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi));
+    result = request.d3d->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi));
     if (SUCCEEDED(result)) result = create_device(dxgi, &wrapper);
-    if (SUCCEEDED(result)) result = wrapper->QueryInterface(__uuidof(IDirect3DDevice), reinterpret_cast<void**>(&capture.device));
+    if (SUCCEEDED(result)) result = wrapper->QueryInterface(__uuidof(IDirect3DDevice), reinterpret_cast<void**>(&out.device));
     release(wrapper);
     release(dxgi);
     if (FAILED(result)) return result;
 
-    capture.buffer_count = 4;
-    result = create_pool(capture);
-    if (SUCCEEDED(result)) result = capture.pool->CreateCaptureSession(capture.item, &capture.session);
+    auto* pools = activation_factory<IDirect3D11CaptureFramePoolStatics2>(
+        L"Windows.Graphics.Capture.Direct3D11CaptureFramePool", __uuidof(IDirect3D11CaptureFramePoolStatics2));
+    if (!pools) return E_NOINTERFACE;
+    const auto format = out.hdr ? DirectXPixelFormat_R16G16B16A16Float : DirectXPixelFormat_B8G8R8A8UIntNormalized;
+    result = pools->CreateFreeThreaded(out.device, format, out.buffer_count, out.pool_size, &out.pool);
+    pools->Release();
     if (FAILED(result)) return result;
-    request_frame_rate(capture);
+
+    result = out.pool->CreateCaptureSession(out.item, &out.session);
+    if (FAILED(result)) return result;
+
+    if (request.min_interval_ticks > 0) {
+        ISessionInterval* interval = nullptr;
+        if (SUCCEEDED(out.session->QueryInterface(kIidSessionInterval, reinterpret_cast<void**>(&interval)))) {
+            out.interval_hr = interval->put_MinUpdateInterval(request.min_interval_ticks);
+            interval->Release();
+        }
+    }
 
     IGraphicsCaptureSession2* cursor = nullptr;
-    if (SUCCEEDED(capture.session->QueryInterface(__uuidof(IGraphicsCaptureSession2), reinterpret_cast<void**>(&cursor)))) {
-        cursor->put_IsCursorCaptureEnabled(capture.cursor);
+    if (SUCCEEDED(out.session->QueryInterface(__uuidof(IGraphicsCaptureSession2), reinterpret_cast<void**>(&cursor)))) {
+        cursor->put_IsCursorCaptureEnabled(request.cursor);
         cursor->Release();
     }
-    capture.cursor_visible = capture.cursor;
     IGraphicsCaptureSession3* border = nullptr;
-    if (SUCCEEDED(capture.session->QueryInterface(__uuidof(IGraphicsCaptureSession3), reinterpret_cast<void**>(&border)))) {
+    if (SUCCEEDED(out.session->QueryInterface(__uuidof(IGraphicsCaptureSession3), reinterpret_cast<void**>(&border)))) {
         border->put_IsBorderRequired(false);
         border->Release();
     }
-    return capture.session->StartCapture();
+    return out.session->StartCapture();
+}
+
+void begin_session_async(WindowCapture& capture)
+{
+    // Avoid entering graphics while a stalled worker still holds the single start slot.
+    if (g_in_flight_starts.load(std::memory_order_relaxed) >= kMaxInFlightStarts) {
+        if (!capture.logged_blocked_start) {
+            LOG_WARNING("Window capture start is still waiting on a previous Windows capture request");
+            capture.logged_blocked_start = true;
+        }
+        capture.retry_in = kStallRetrySeconds;
+        return;
+    }
+
+    DWORD current_pid = 0;
+    GetWindowThreadProcessId(capture.window, &current_pid);
+    if (!current_pid || (capture.window_pid && current_pid != capture.window_pid)) {
+        capture.retry_in = kRetrySeconds;
+        return;
+    }
+    if (!capture.window_pid) capture.window_pid = current_pid;
+
+    StartRequest request;
+    request.window = capture.window;
+    request.window_pid = capture.window_pid;
+    request.cursor = capture.cursor;
+
+    // Ask for every refresh. Beyond twice the usual recording rate more frames add
+    // nothing, so very fast displays deliver every second or third one.
+    const double refresh = refresh_rate(capture.window);
+    const double every = std::max(1.0, std::floor(refresh / 120.0));
+    const double delivered = refresh / every;
+    const int target_fps = std::max(1, ConfigManager::instance().video().fps);
+    // Room for what arrives between two recorded frames, plus the one on screen.
+    request.buffer_count = std::clamp(static_cast<int>(delivered / target_fps) + 2, 3, 5);
+    request.min_interval_ticks = static_cast<INT64>((every - 0.5) / refresh * 10000000.0);
+
+    // Briefly enter graphics ONLY to snapshot the D3D11 device ref and HDR state.
+    obs.obs_enter_graphics();
+    auto* d3d = static_cast<ID3D11Device*>(obs.gs_get_device_obj());
+    if (d3d) {
+        // Windows works on the device from threads of its own while capturing.
+        ID3D11Multithread* threads = nullptr;
+        if (SUCCEEDED(d3d->QueryInterface(__uuidof(ID3D11Multithread), reinterpret_cast<void**>(&threads)))) {
+            threads->SetMultithreadProtected(TRUE);
+            threads->Release();
+        }
+        d3d->AddRef();
+        request.d3d = d3d;
+        request.hdr = obs.gs_is_monitor_hdr(MonitorFromWindow(capture.window, MONITOR_DEFAULTTONEAREST));
+    }
+    obs.obs_leave_graphics();
+
+    if (!request.d3d) {
+        capture.retry_in = kRetrySeconds;
+        return;
+    }
+
+    AsyncSessionStarter<CaptureSessionObjects>::StatePtr state;
+    if (!capture.starter.try_begin(g_in_flight_starts, kMaxInFlightStarts, state)) {
+        request.d3d->Release();
+        capture.retry_in = kRetrySeconds;
+        return;
+    }
+
+    try {
+        std::thread([request, state]() mutable {
+            const HRESULT ro = RoInitialize(RO_INIT_MULTITHREADED);
+            CaptureSessionObjects built;
+            const HRESULT hr = (SUCCEEDED(ro) || ro == RPC_E_CHANGED_MODE)
+                ? build_session_on_worker(request, built)
+                : ro;
+            request.d3d->Release();
+            if (FAILED(hr)) close_session_objects(built);
+            AsyncSessionStarter<CaptureSessionObjects>::complete(
+                state, hr, std::move(built), close_session_objects, g_in_flight_starts);
+            if (SUCCEEDED(ro)) RoUninitialize();
+        }).detach();
+        capture.logged_blocked_start = false;
+    } catch (...) {
+        request.d3d->Release();
+        capture.starter.cancel(close_session_async);
+        g_in_flight_starts.fetch_sub(1, std::memory_order_acq_rel);
+        capture.retry_in = kRetrySeconds;
+    }
 }
 
 // Leaves out the title bar and borders of a windowed game.
@@ -329,6 +472,7 @@ void show_frame(WindowCapture& capture, IDirect3D11CaptureFrame* next)
             texture->GetDesc(&description);
             std::swap(capture.frame, next); // Releasing the old one returns its buffer.
             capture.picture = picture;
+            capture.picture_hdr = capture.active.hdr;
             update_crop(capture, description.Width, description.Height);
         }
     }
@@ -337,22 +481,24 @@ void show_frame(WindowCapture& capture, IDirect3D11CaptureFrame* next)
     release(surface);
     release(next);
 
-    const bool resized = content.Width != capture.pool_size.Width || content.Height != capture.pool_size.Height;
+    const bool valid_size = content.Width > 0 && content.Height > 0;
+    const bool resized = content.Width != capture.active.pool_size.Width || content.Height != capture.active.pool_size.Height;
     const bool hdr = obs.gs_is_monitor_hdr(MonitorFromWindow(capture.window, MONITOR_DEFAULTTONEAREST));
-    if ((resized && content.Width > 0 && content.Height > 0) || hdr != capture.hdr) {
-        capture.pool_size = content;
-        capture.hdr = hdr;
+    if (valid_size && (resized || hdr != capture.active.hdr)) {
         // The old buffers stay valid until their frames are released.
         const auto format = hdr ? DirectXPixelFormat_R16G16B16A16Float : DirectXPixelFormat_B8G8R8A8UIntNormalized;
-        capture.pool->Recreate(capture.device, format, capture.buffer_count, content);
-        gs_texture_t* shown = capture.picture;
-        auto& buffers = capture.buffers;
-        buffers.erase(std::remove_if(buffers.begin(), buffers.end(), [shown](const auto& buffer) {
-            if (buffer.second == shown) return false;
-            obs.gs_texture_destroy(buffer.second);
-            buffer.first->Release();
-            return true;
-        }), buffers.end());
+        if (SUCCEEDED(capture.active.pool->Recreate(capture.active.device, format, capture.active.buffer_count, content))) {
+            capture.active.pool_size = content;
+            capture.active.hdr = hdr;
+            gs_texture_t* shown = capture.picture;
+            auto& buffers = capture.buffers;
+            buffers.erase(std::remove_if(buffers.begin(), buffers.end(), [shown](const auto& buffer) {
+                if (buffer.second == shown) return false;
+                obs.gs_texture_destroy(buffer.second);
+                buffer.first->Release();
+                return true;
+            }), buffers.end());
+        }
     }
 }
 
@@ -360,7 +506,7 @@ IDirect3D11CaptureFrame* newest_frame(WindowCapture& capture)
 {
     IDirect3D11CaptureFrame* newest = nullptr;
     IDirect3D11CaptureFrame* next = nullptr;
-    while (SUCCEEDED(capture.pool->TryGetNextFrame(&next)) && next) {
+    while (SUCCEEDED(capture.active.pool->TryGetNextFrame(&next)) && next) {
         release(newest);
         newest = std::exchange(next, nullptr);
     }
@@ -375,10 +521,10 @@ void update_cursor(WindowCapture& capture)
     GetWindowThreadProcessId(GetForegroundWindow(), &focused);
     GetWindowThreadProcessId(capture.window, &captured);
     const bool visible = capture.cursor && focused == captured;
-    if (visible == capture.cursor_visible) return;
+    if (visible == capture.active.cursor_visible) return;
     IGraphicsCaptureSession2* cursor = nullptr;
-    if (SUCCEEDED(capture.session->QueryInterface(__uuidof(IGraphicsCaptureSession2), reinterpret_cast<void**>(&cursor)))) {
-        if (SUCCEEDED(cursor->put_IsCursorCaptureEnabled(visible))) capture.cursor_visible = visible;
+    if (SUCCEEDED(capture.active.session->QueryInterface(__uuidof(IGraphicsCaptureSession2), reinterpret_cast<void**>(&cursor)))) {
+        if (SUCCEEDED(cursor->put_IsCursorCaptureEnabled(visible))) capture.active.cursor_visible = visible;
         cursor->Release();
     }
 }
@@ -390,6 +536,8 @@ void video_tick(void* data, float seconds)
     if (!showing) {
         // Unread buffers fill up and Windows stops copying into them, so an
         // idle session costs nothing and is ready when the game comes back.
+        // Cancel an in-flight start so a hidden source never holds the worker slot.
+        if (capture.starter.is_pending()) capture.starter.cancel(close_session_async);
         if (capture.was_showing) {
             capture.width = 0;
             capture.height = 0;
@@ -398,19 +546,45 @@ void video_tick(void* data, float seconds)
         return;
     }
 
-    obs.obs_enter_graphics();
     if (!IsWindow(capture.window)) {
         // Closed. Its last picture stays up until something else takes over.
         end_session(capture);
-    } else if (!capture.session) {
-        capture.retry_in -= seconds;
-        if (capture.retry_in <= 0.0f && IsWindowVisible(capture.window) && !IsIconic(capture.window)) {
-            const HRESULT result = start_session(capture);
-            if (FAILED(result)) {
-                LOG_WARNING("Could not capture the window yet: " + hex(result));
-                stop_session(capture);
+    } else if (!capture.active.session) {
+        long result = S_OK;
+        CaptureSessionObjects ready;
+        using Status = AsyncSessionStarter<CaptureSessionObjects>::PollStatus;
+        switch (capture.starter.poll(seconds, kStartTimeoutSeconds, result, ready, close_session_async)) {
+        case Status::Ready: {
+            DWORD current_pid = 0;
+            GetWindowThreadProcessId(capture.window, &current_pid);
+            if (!current_pid || current_pid != ready.window_pid) {
+                close_session_async(ready);
                 capture.retry_in = kRetrySeconds;
+                break;
             }
+            if (FAILED(ready.interval_hr)) {
+                LOG_WARNING("Window capture stays at Windows' default frame rate: " + hex(ready.interval_hr));
+            }
+            capture.logged_blocked_start = false;
+            capture.active = std::move(ready);
+            break;
+        }
+        case Status::Failed:
+            LOG_WARNING("Could not capture the window yet: " + hex(static_cast<HRESULT>(result)));
+            capture.retry_in = kRetrySeconds;
+            break;
+        case Status::TimedOut:
+            LOG_WARNING("Window capture took too long to start; keeping the current picture");
+            capture.retry_in = kStallRetrySeconds;
+            break;
+        case Status::Pending:
+            break;
+        case Status::Idle:
+            capture.retry_in -= seconds;
+            if (capture.retry_in <= 0.0f && IsWindowVisible(capture.window) && !IsIconic(capture.window)) {
+                begin_session_async(capture);
+            }
+            break;
         }
     } else {
         IDirect3D11CaptureFrame* next = newest_frame(capture);
@@ -421,7 +595,9 @@ void video_tick(void* data, float seconds)
             if (capture.picture) release(next);
         }
         if (next) {
+            obs.obs_enter_graphics();
             show_frame(capture, next);
+            obs.obs_leave_graphics();
         } else if (capture.picture && !capture.width && (capture.fresh_frame_in -= seconds) <= 0.0f) {
             D3D11_TEXTURE2D_DESC description{};
             for (const auto& buffer : capture.buffers) {
@@ -436,7 +612,6 @@ void video_tick(void* data, float seconds)
         }
     }
     capture.was_showing = true;
-    obs.obs_leave_graphics();
 }
 
 void video_render(void* data, gs_effect_t*)
@@ -453,7 +628,7 @@ void video_render(void* data, gs_effect_t*)
     float multiplier = 1.0f;
     bool linear = true;
     const gs_color_space space = obs.gs_get_color_space();
-    if (capture.hdr) {
+    if (capture.picture_hdr) {
         technique = space == GS_CS_709_EXTENDED ? "DrawMultiply" : "DrawMultiplyTonemap";
         multiplier = 80.0f / obs.obs_get_video_sdr_white_level();
     } else if (space == GS_CS_709_SCRGB) {
@@ -480,7 +655,7 @@ void video_render(void* data, gs_effect_t*)
 
 gs_color_space video_get_color_space(void* data, size_t count, const gs_color_space* preferred)
 {
-    const gs_color_space own = static_cast<WindowCapture*>(data)->hdr ? GS_CS_709_EXTENDED : GS_CS_SRGB;
+    const gs_color_space own = static_cast<WindowCapture*>(data)->picture_hdr ? GS_CS_709_EXTENDED : GS_CS_SRGB;
     gs_color_space space = own;
     for (size_t i = 0; i < count; ++i) {
         space = preferred[i];
@@ -505,6 +680,7 @@ void* create(obs_data_t* settings, obs_source_t* source)
     auto* capture = new WindowCapture();
     capture->source = source;
     capture->window = reinterpret_cast<HWND>(static_cast<uintptr_t>(obs.obs_data_get_int(settings, "window")));
+    GetWindowThreadProcessId(capture->window, &capture->window_pid);
     capture->cursor = obs.obs_data_get_bool(settings, "cursor");
     gs_device_loss callbacks{};
     callbacks.device_loss_release = device_lost;
@@ -521,8 +697,9 @@ void destroy(void* data)
     auto* capture = static_cast<WindowCapture*>(data);
     obs.obs_enter_graphics();
     obs.gs_unregister_loss_callbacks(capture);
-    stop_session(*capture);
+    forget_picture(*capture);
     obs.obs_leave_graphics();
+    end_session(*capture);
     delete capture;
 }
 
@@ -574,6 +751,7 @@ void register_window_capture(HMODULE module)
         LOG_ERROR("This OBS version lacks functions window capture needs");
         return;
     }
+    pin_mta_apartment();
     request_borderless_capture();
 
     obs_source_info info{};

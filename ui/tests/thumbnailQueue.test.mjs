@@ -147,7 +147,11 @@ test('a forced worker replaces the picture written by the overlapping pre-trim j
     ensureSafeClipVideoPath: id => id + '.mp4',
     resolve: path => path,
     basename: path => path,
+    getClipsPath: () => '.',
+    recordingPath: (_root, path) => path,
+    recordingStats: async () => ({ isFile: () => true }),
     deletingClips: new Set(),
+    trimmingClips: new Set(),
     existsSync: path => path.endsWith('.mp4') || writes.length > 0,
     thumbnailsPath: 'thumbs',
     mkdir: async () => {},
@@ -194,6 +198,10 @@ test('startup reuses the clip listing, bounds metadata reads and shares the visi
     parsePictureFile,
     pictureCutMs,
     deletingClips: new Set(['gone']),
+    trimmingClips: new Set(),
+    getClipsPath: () => 'clips',
+    recordingPath: (_root, path) => path,
+    recordingStats: async () => ({ isFile: () => true }),
     readdir: async dir => {
       listings.push(dir)
       return folders[dir]

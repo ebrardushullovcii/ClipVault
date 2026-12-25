@@ -167,6 +167,8 @@ export interface AppSettings {
     target_size_mb?: number | 'original'
     fps?: number | 'original'
     resolution?: string
+    auto_delete_enabled?: boolean
+    auto_delete_days?: number
   }
   ui?: {
     show_notifications?: boolean
@@ -274,9 +276,13 @@ export interface CaptureWindowInfo {
 
 export interface ElectronAPI {
   getSettings: () => Promise<AppSettings>
-  saveSettings: (
-    settings: AppSettings
-  ) => Promise<{ success: boolean; restarted?: boolean; restartRequired?: boolean; error?: string }>
+  saveSettings: (settings: AppSettings) => Promise<{
+    success: boolean
+    restarted?: boolean
+    restartRequired?: boolean
+    cleanedExports?: number
+    error?: string
+  }>
   restartBackend: () => Promise<{ success: boolean; restarted?: boolean }>
   getRecorderStatus: () => Promise<RecorderStatusInfo>
   getMonitors: () => Promise<MonitorInfo[]>

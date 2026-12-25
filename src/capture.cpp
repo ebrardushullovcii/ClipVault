@@ -297,7 +297,8 @@ bool CaptureManager::create_window_layer(const CaptureWindow& window, Layer& lay
     obs_api::data_set_int(settings, "window", static_cast<long long>(window.handle));
     obs_api::data_set_bool(settings, "cursor", ConfigManager::instance().video().capture_cursor);
     layer = {};
-    layer.source = obs_api::source_create(kWindowCaptureId, "window", settings, nullptr);
+    const std::string source_name = "window_" + std::to_string(++window_source_id_);
+    layer.source = obs_api::source_create(kWindowCaptureId, source_name.c_str(), settings, nullptr);
     obs_api::data_release(settings);
     if (!layer.source) {
         last_error_ = "Failed to create the window capture source";

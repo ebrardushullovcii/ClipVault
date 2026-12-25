@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'child_process'
 import { existsSync, mkdirSync, readFileSync, watch } from 'fs'
 import { tmpdir } from 'os'
-import { dirname, join, resolve } from 'path'
+import { dirname, isAbsolute, join, resolve } from 'path'
 import { promisify } from 'util'
 
 const execFileAsync = promisify(execFile)
@@ -75,19 +75,30 @@ export function watchRecorderStatus(onChange: (status: RecorderStatus) => void):
   let pending: NodeJS.Timeout | undefined
   let watcher: ReturnType<typeof watch> | undefined
   const warn = (error: unknown) => console.warn('Cannot follow the recorder status:', error)
+  const closeWatcher = (error?: unknown) => {
+    if (error) warn(error)
+    watcher?.close()
+    watcher = undefined
+  }
   try {
     mkdirSync(statusDir, { recursive: true })
-    watcher = watch(statusDir, () => {
+    watcher = watch(statusDir, (_event, filename) => {
+      // On Windows, deleting a watched folder fires its absolute path in a tight loop.
+      if (typeof filename === 'string' && isAbsolute(filename)) {
+        closeWatcher()
+        check()
+        return
+      }
       clearTimeout(pending)
       pending = setTimeout(check, 100)
-    }).on('error', warn)
+    }).on('error', closeWatcher)
   } catch (error) {
     warn(error)
   }
   // Retain polling if watching fails or the recorder dies without updating the file.
   const poll = setInterval(check, 5000).unref()
   return () => {
-    watcher?.close()
+    closeWatcher()
     clearTimeout(pending)
     clearInterval(poll)
   }

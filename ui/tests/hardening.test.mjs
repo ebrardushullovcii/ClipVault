@@ -1,7 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { link, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import {
+  link,
+  mkdtemp,
+  mkdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
 import { createRequire } from 'node:module'
@@ -23,7 +33,10 @@ const bundle = file =>
 
 // Register the actual IPC handlers without running app.whenReady, a recorder or any subprocess.
 const code = bundle('main')
-async function setup(t, { ffmpeg = {}, fs = require('fs') } = {}) {
+async function setup(
+  t,
+  { ffmpeg = {}, fs = require('fs'), fsPromises = require('fs/promises') } = {}
+) {
   const dir = await mkdtemp(join(tmpdir(), 'clipvault-ipc-'))
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }))
   const root = join(dir, 'videos', 'ClipVault')
@@ -50,6 +63,8 @@ async function setup(t, { ffmpeg = {}, fs = require('fs') } = {}) {
       this.visible = options.show
       this.webContents = Object.assign(new EventEmitter(), {
         mainFrame: {},
+        isDestroyed: () => false,
+        send: () => {},
         setWindowOpenHandler: handler => {
           this.open = handler
         },
@@ -95,12 +110,16 @@ async function setup(t, { ffmpeg = {}, fs = require('fs') } = {}) {
     argv: ['node', join(dir, 'main.js')],
     resourcesPath: dir,
     execPath: 'node',
+    cwd: () => dir,
   })
+  const restartRecorder = t.mock.fn(async () => true)
   const load = id => {
     if (id === 'electron') return electron
-    if (id === './recorder') return { setStartWithWindows: async () => async () => {} }
+    if (id === './recorder')
+      return { setStartWithWindows: async () => async () => {}, restartRecorder }
     if (id === 'fluent-ffmpeg') return ffmpeg
     if (id === 'fs') return fs
+    if (id === 'fs/promises') return fsPromises
     return require(id)
   }
   const api = new Function(
@@ -109,14 +128,15 @@ async function setup(t, { ffmpeg = {}, fs = require('fs') } = {}) {
     'console',
     '__dirname',
     code +
-      '\nreturn { createWindow, cleanupOrphanedCache, getClipsPath, repairSettings, migrateMetadata, migrateLegacyCredentials, persistNormalizedSettings, validateExportSharePath, preview: () => exportPreview?.window, window: () => mainWindow }'
+      '\nreturn { createWindow, cleanupOrphanedCache, cleanupExpiredExports, getClipsPath, repairSettings, migrateMetadata, migrateLegacyCredentials, persistNormalizedSettings, validateExportSharePath, stopClipsWatcher, preview: () => exportPreview?.window, window: () => mainWindow }'
   )(load, proc, { log() {}, warn() {}, error() {} }, dir)
+  t.after(() => api.stopClipsWatcher())
   await api.createWindow()
   const win = api.window()
   const sender = win.webContents
   const invoke = (name, ...args) =>
     handlers.get(name)({ sender, senderFrame: sender.mainFrame }, ...args)
-  return { ...api, app, proc, dir, root, win, invoke, handlers, electron }
+  return { ...api, app, proc, dir, root, win, invoke, handlers, electron, restartRecorder }
 }
 
 test('video, probe and export IPC reject traversal, devices, other folders and non-MP4s', async t => {
@@ -357,11 +377,16 @@ test('recorder watch coalesces bursts and releases the watcher, debounce and pol
   signal()
   t.mock.timers.tick(105)
   assert.equal(reads, 1)
-  signal()
+  // Deleting the watched folder on Windows fires its absolute path; close watcher, keep poll.
+  signal('rename', process.platform === 'win32' ? 'C:\\clipvault-status' : '/clipvault-status')
+  assert.equal(closed, 1)
+  assert.equal(reads, 2)
+  t.mock.timers.tick(5000)
+  assert.equal(reads, 3)
   stop()
   t.mock.timers.tick(10000)
   assert.equal(closed, 1)
-  assert.equal(reads, 1)
+  assert.equal(reads, 3)
 })
 
 test('clips path follows file versions, retries bad JSON and invalidates even for identical stamps', async t => {
@@ -470,4 +495,219 @@ test('startup cleanup honors the shared listing and leaves remaining files alone
   assert.deepEqual(await cleanupOrphanedCache(...args), { deletedCount: 2, errors: [] })
   assert.equal(await readFile(keep, 'utf8'), 'fixture')
   for (const file of [orphan, audio]) await assert.rejects(readFile(file), { code: 'ENOENT' })
+})
+
+test('export auto-delete removes only expired exported MP4s and never touches full clips', async t => {
+  const { root, dir, invoke, cleanupExpiredExports, restartRecorder } = await setup(t)
+  const exported = join(root, 'exported-clips')
+  await mkdir(exported, { recursive: true })
+  const now = Date.now()
+  const tenDaysAgo = new Date(now - 10 * 86_400_000)
+  const twoDaysAgo = new Date(now - 2 * 86_400_000)
+
+  const fullClip = join(root, 'full_old_clip.mp4')
+  const oldExport = join(exported, 'old_share_export.mp4')
+  const activeExport = join(exported, 'protected_export.mp4')
+  const recentExport = join(exported, 'recent_share_export.mp4')
+  const nonMp4 = join(exported, 'notes.txt')
+  const nestedDir = join(exported, 'nested')
+  const nestedMp4 = join(nestedDir, 'nested_old.mp4')
+  const linkedExport = join(exported, 'linked_old.mp4')
+  await mkdir(nestedDir)
+  for (const file of [fullClip, oldExport, activeExport, recentExport, nonMp4, nestedMp4]) {
+    await writeFile(file, 'payload')
+  }
+  await link(fullClip, linkedExport)
+  for (const file of [fullClip, oldExport, activeExport, nonMp4, nestedMp4, linkedExport]) {
+    await utimes(file, tenDaysAgo, tenDaysAgo)
+  }
+  await utimes(recentExport, twoDaysAgo, twoDaysAgo)
+
+  // Quitting skips cleanup completely.
+  assert.deepEqual(await cleanupExpiredExports(root, 7, { now, isQuitting: () => true }), {
+    deletedCount: 0,
+    freedBytes: 0,
+    errors: [],
+  })
+
+  // Normal sweep deletes only the unprotected old MP4 in exported-clips,
+  // and honors live protection callbacks checked right before each unlink.
+  const sweep = await cleanupExpiredExports(root, 7, {
+    now,
+    isProtected: candidates =>
+      candidates.some(p => p.toLowerCase().endsWith('protected_export.mp4')),
+  })
+  assert.equal(sweep.deletedCount, 1)
+  assert.equal(sweep.freedBytes, 7)
+  assert.deepEqual(sweep.errors, [])
+  await assert.rejects(readFile(oldExport), { code: 'ENOENT' })
+  for (const kept of [fullClip, activeExport, recentExport, nonMp4, nestedMp4, linkedExport]) {
+    assert.equal(await readFile(kept, 'utf8'), 'payload')
+  }
+
+  // Defaults are off / 7 days; oversized retention clamps to 365 instead of shrinking to 7.
+  const current = await invoke('settings:get')
+  assert.equal(current.export.auto_delete_enabled, false)
+  assert.equal(current.export.auto_delete_days, 7)
+  await invoke('settings:save', {
+    ...current,
+    export: { ...current.export, auto_delete_enabled: false, auto_delete_days: 400 },
+  })
+  assert.equal((await invoke('settings:get')).export.auto_delete_days, 365)
+  await writeFile(oldExport, 'pre-existing-export')
+  await utimes(oldExport, tenDaysAgo, tenDaysAgo)
+  const saved = await invoke('settings:save', {
+    ...current,
+    export: { ...current.export, auto_delete_enabled: true, auto_delete_days: 7 },
+  })
+  assert.equal(saved.success, true)
+  assert.equal(saved.restartRequired, false)
+  assert.equal(saved.cleanedExports, 2) // oldExport + activeExport (no longer protected)
+  assert.equal(restartRecorder.mock.callCount(), 0)
+  assert.equal(await readFile(fullClip, 'utf8'), 'payload')
+  assert.equal(await readFile(recentExport, 'utf8'), 'payload')
+
+  // Reject a junctioned exported-clips folder safely without touching targets outside the library.
+  const outside = join(dir, 'outside-exports')
+  await mkdir(outside)
+  const outsideOld = join(outside, 'victim.mp4')
+  await writeFile(outsideOld, 'safe')
+  await utimes(outsideOld, tenDaysAgo, tenDaysAgo)
+  await rm(exported, { recursive: true, force: true })
+  await symlink(outside, exported, 'junction')
+  const blocked = await cleanupExpiredExports(root, 7, { now })
+  assert.equal(blocked.deletedCount, 0)
+  assert.match(blocked.errors[0], /not a regular directory/)
+  assert.equal(await readFile(outsideOld, 'utf8'), 'safe')
+})
+
+test('trimInPlace validates paths, protects non-MP4 files, resets metadata on probe failure and cleans all caches', async t => {
+  const ffmpeg = () => {
+    const command = new EventEmitter()
+    for (const method of ['seekInput', 'duration', 'outputOptions']) command[method] = () => command
+    command.save = out => {
+      void writeFile(out, 'trimmed-video').then(() => command.emit('end'))
+    }
+    return command
+  }
+  ffmpeg.ffprobe = t.mock.fn((_, done) => done(new Error('probe unavailable')))
+
+  const { root, dir, invoke } = await setup(t, { ffmpeg })
+  const nonMp4 = join(root, 'important.txt')
+  await writeFile(nonMp4, 'do-not-delete')
+  await assert.rejects(
+    invoke('editor:trimInPlace', {
+      clipId: 'important',
+      clipPath: nonMp4,
+      trimStart: 0,
+      trimEnd: 5,
+    }),
+    /Invalid/
+  )
+  assert.equal(await readFile(nonMp4, 'utf8'), 'do-not-delete')
+
+  const clipPath = join(root, 'clip_one.mp4')
+  await writeFile(clipPath, 'original-video')
+  await assert.rejects(
+    invoke('editor:trimInPlace', {
+      clipId: 'other_clip',
+      clipPath,
+      trimStart: 0,
+      trimEnd: 5,
+    }),
+    /does not match/
+  )
+  await assert.rejects(
+    invoke('editor:trimInPlace', {
+      clipId: 'clip_one',
+      clipPath,
+      trimStart: Number.NaN,
+      trimEnd: 5,
+    }),
+    /Invalid trim range/
+  )
+
+  const metadataDir = join(root, 'clips-metadata')
+  const metadataPath = join(metadataDir, 'clip_one.json')
+  await mkdir(metadataDir, { recursive: true })
+  await writeFile(
+    metadataPath,
+    JSON.stringify({ trim: { start: 10, end: 25 }, playheadPosition: 18, favorite: true })
+  )
+  const audioDir = join(dir, 'thumbnails', 'audio')
+  await mkdir(audioDir, { recursive: true })
+  const track1 = join(audioDir, 'clip_one_track1.m4a')
+  const track2 = join(audioDir, 'clip_one_track2.m4a')
+  await writeFile(track1, 'a1')
+  await writeFile(track2, 'a2')
+
+  const result = await invoke('editor:trimInPlace', {
+    clipId: 'clip_one',
+    clipPath,
+    trimStart: 2,
+    trimEnd: 9,
+  })
+  assert.equal(result.success, true)
+  assert.equal(result.newDuration, 7)
+  assert.match(result.warning, /probe/i)
+  assert.equal(await readFile(clipPath, 'utf8'), 'trimmed-video')
+  const updatedMeta = JSON.parse(await readFile(metadataPath, 'utf8'))
+  assert.deepEqual(updatedMeta.trim, { start: 0, end: 7 })
+  assert.equal(updatedMeta.playheadPosition, 0)
+  assert.equal(updatedMeta.favorite, true)
+  await assert.rejects(readFile(track1), { code: 'ENOENT' })
+  await assert.rejects(readFile(track2), { code: 'ENOENT' })
+})
+
+test('trimInPlace preserves the original backup when replacement and automatic rollback fail', async t => {
+  const { readdir } = await import('node:fs/promises')
+  const realFsPromises = require('node:fs/promises')
+  let renames = 0
+  let clipPath = ''
+  const fsPromises = {
+    ...realFsPromises,
+    rename: async (from, to) => {
+      renames += 1
+      if (renames === 1) return await realFsPromises.rename(from, to)
+      if (renames === 2) {
+        await writeFile(clipPath, 'colliding-file')
+        throw new Error('simulated swap failure')
+      }
+      return await realFsPromises.rename(from, to)
+    },
+  }
+  const ffmpeg = () => {
+    const command = new EventEmitter()
+    for (const method of ['seekInput', 'duration', 'outputOptions']) command[method] = () => command
+    command.save = out => {
+      void writeFile(out, 'trimmed').then(() => command.emit('end'))
+    }
+    return command
+  }
+  const { root, invoke } = await setup(t, { ffmpeg, fsPromises })
+  clipPath = join(root, 'rollback_clip.mp4')
+  await writeFile(clipPath, 'original-precious-data')
+
+  await assert.rejects(
+    invoke('editor:trimInPlace', {
+      clipId: 'rollback_clip',
+      clipPath,
+      trimStart: 0,
+      trimEnd: 5,
+    }),
+    /original clip backup was preserved at:/
+  )
+  const files = await readdir(root)
+  const backup = files.find(f => f.startsWith('rollback_clip.mp4.') && f.endsWith('.bak'))
+  assert.ok(backup, 'Original backup file must remain preserved on disk')
+  assert.equal(await readFile(join(root, backup), 'utf8'), 'original-precious-data')
+})
+
+test('clips:getList strips only the terminal .mp4 suffix and ignores unsafe IDs', async t => {
+  const { root, invoke } = await setup(t)
+  await writeFile(join(root, 'a.mp4.b.mp4'), 'v1')
+  await writeFile(join(root, 'a.b.mp4.mp4'), 'v2')
+  await writeFile(join(root, 'bad..mp4'), 'unsafe')
+  const list = await invoke('clips:getList')
+  assert.deepEqual(list.map(c => c.id).sort(), ['a.b.mp4', 'a.mp4.b'])
 })

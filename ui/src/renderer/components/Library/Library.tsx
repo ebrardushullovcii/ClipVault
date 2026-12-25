@@ -1069,7 +1069,7 @@ export const Library: React.FC<LibraryProps> = ({
       const audioTrack1 = resolveAudioEnabled(clip.metadata?.audio?.track1)
       const audioTrack2 = resolveAudioEnabled(clip.metadata?.audio?.track2)
 
-      const baseFilename = clip.filename.replace('.mp4', '')
+      const baseFilename = clip.filename.replace(/\.mp4$/i, '')
       // Avoid punctuation-group regexes that Tailwind can mistake for class syntax.
       const timestamp = new Date()
         .toISOString()

@@ -12,6 +12,7 @@ namespace clipvault {
 namespace {
 
 constexpr char kCrashOption[] = "--crashes=";
+constexpr char kHangOption[] = "--hangs=";
 constexpr int kMaxQuickCrashes = 3;
 constexpr ULONGLONG kQuickCrashMs = 2 * 60 * 1000;
 constexpr DWORD kHang = 0xE0564348; // Our own exception code
@@ -21,6 +22,8 @@ constexpr DWORD kReportTimeoutMs = 20000;
 constexpr DWORD kExitTimeoutMs = 12000;
 
 int g_previous_crashes = 0;
+int g_previous_hangs = 0;
+LONG g_was_hang = 0;
 ULONGLONG g_started = 0;
 HANDLE g_exiting = nullptr;
 HANDLE g_crashing = nullptr;
@@ -52,11 +55,19 @@ void write_report(const char* text)
 
     const bool exiting = WaitForSingleObject(g_exiting, 0) == WAIT_OBJECT_0;
     const bool quick = GetTickCount64() - g_started < kQuickCrashMs;
-    const int crashes = quick ? g_previous_crashes + 1 : 1;
-    if (!exiting && crashes < kMaxQuickCrashes) {
-        // --restart waits for this process to be gone.
+    const bool is_hang = InterlockedCompareExchange(&g_was_hang, 0, 0) != 0;
+    const int crashes = is_hang ? (quick ? g_previous_crashes : 0) : (quick ? g_previous_crashes + 1 : 1);
+    const int hangs = is_hang ? (quick ? g_previous_hangs + 1 : 1) : (quick ? g_previous_hangs : 0);
+    if (!exiting) {
         wchar_t command[33000];
-        swprintf(command, 33000, L"\"%ls\" %ls --restart --crashes=%d", g_program, g_options, crashes);
+        if (crashes < kMaxQuickCrashes && hangs < kMaxQuickCrashes) {
+            // --restart waits for this process to be gone.
+            swprintf(command, 33000, L"\"%ls\" %ls --restart --crashes=%d --hangs=%d",
+                g_program, g_options, crashes, hangs);
+        } else {
+            // Never silently leave the user with a dead recorder after repeated failures.
+            swprintf(command, 33000, L"\"%ls\" --stopped-notice", g_program);
+        }
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
         PROCESS_INFORMATION process{};
@@ -153,6 +164,8 @@ void install_crash_recovery(const std::string& command_line)
     g_crashing = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     const size_t option = command_line.find(kCrashOption);
     if (option != std::string::npos) g_previous_crashes = std::atoi(command_line.c_str() + option + strlen(kCrashOption));
+    const size_t hang_option = command_line.find(kHangOption);
+    if (hang_option != std::string::npos) g_previous_hangs = std::atoi(command_line.c_str() + hang_option + strlen(kHangOption));
     GetModuleFileNameW(nullptr, g_program, 32768);
     wcscpy_s(g_options, command_line.find("--background") != std::string::npos ? L"--background" : L"--tray");
     g_report_folder = paths::to_wide(paths::log_dir());
@@ -181,6 +194,7 @@ void recover_from_hang(const std::string& what)
 {
     static LONG entered = 0;
     if (InterlockedExchange(&entered, 1)) return;
+    InterlockedExchange(&g_was_hang, 1);
     LOG_ERROR(what + " hangs; starting over");
     // Crashing on purpose reports what every thread is stuck on. On a thread of
     // its own, so the caller can still step in if that hangs too.
@@ -195,6 +209,11 @@ void expect_exit()
 int recent_crashes()
 {
     return g_previous_crashes;
+}
+
+int recent_hangs()
+{
+    return g_previous_hangs;
 }
 
 } // namespace clipvault

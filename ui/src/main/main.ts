@@ -1865,18 +1865,22 @@ ipcMain.handle('clips:getList', async () => {
     )
 
     if (pendingMetadataUpdates.length > 0) {
-      await ensureLibraryFolder(metadataDir)
-      for (const update of pendingMetadataUpdates) {
-        try {
-          const info = await existingFile(update.metadataPath)
-          if (info && (!info.isFile() || info.nlink > 1)) {
-            throw new Error('Invalid metadata target.')
+      try {
+        await ensureLibraryFolder(metadataDir)
+        for (const update of pendingMetadataUpdates) {
+          try {
+            const info = await existingFile(update.metadataPath)
+            if (info && (!info.isFile() || info.nlink > 1)) {
+              throw new Error('Invalid metadata target.')
+            }
+            await writeFile(update.metadataPath, JSON.stringify(update.metadata, null, 2), 'utf-8')
+            migratedGameTags += 1
+          } catch (error) {
+            console.error('Failed to write migrated metadata:', error)
           }
-          await writeFile(update.metadataPath, JSON.stringify(update.metadata, null, 2), 'utf-8')
-          migratedGameTags += 1
-        } catch (error) {
-          console.error('Failed to write migrated metadata:', error)
         }
+      } catch (error) {
+        console.error('Failed to ensure metadata folder for game-tag migration:', error)
       }
     }
 
@@ -1950,15 +1954,25 @@ async function runExportAutoDelete(settingsOverride?: {
     if (!currentSettings.export.auto_delete_enabled) {
       return { deletedCount: 0, freedBytes: 0, errors: [] }
     }
-    const protectedPaths = [
-      ...activeExportPaths,
-      ...(exportPreview?.filePath ? [exportPreview.filePath] : []),
-    ]
+    const isProtected = async (candidatePaths: readonly string[]) => {
+      const normalized = new Set(candidatePaths.map(p => resolve(p).toLowerCase()))
+      for (const active of activeExportPaths) {
+        if (normalized.has(active)) return true
+      }
+      const previewPath = exportPreview?.filePath
+      if (previewPath) {
+        const resolvedPreview = resolve(previewPath).toLowerCase()
+        if (normalized.has(resolvedPreview)) return true
+        const canonicalPreview = await fsRealpath(previewPath).catch(() => null)
+        if (canonicalPreview && normalized.has(canonicalPreview.toLowerCase())) return true
+      }
+      return false
+    }
     return await cleanupExpiredExports(
       currentSettings.output_path,
       currentSettings.export.auto_delete_days,
       {
-        protectedPaths,
+        isProtected,
         isQuitting: () => isQuitting,
       }
     )
@@ -2024,12 +2038,12 @@ ipcMain.handle('clips:delete', async (_, clipId: string) => {
   if (deletingClips.has(clipId) || trimmingClips.has(clipId)) {
     throw new Error('Clip is currently being modified or deleted.')
   }
-  const existingVideo = await existingFile(videoPath)
-  if (existingVideo && !existingVideo.isFile()) {
-    throw new Error('Expected a regular recording file.')
-  }
   deletingClips.add(clipId)
   try {
+    const existingVideo = await existingFile(videoPath)
+    if (existingVideo && !existingVideo.isFile()) {
+      throw new Error('Expected a regular recording file.')
+    }
     audioExtractionControllers.get(clipId)?.abort()
     await Promise.allSettled([
       thumbnailQueue.runningFor(clipId),
@@ -3314,15 +3328,8 @@ ipcMain.handle(
       try {
         await rename(safeClipPath, backupPath)
         backupCreated = true
-        try {
-          await rename(tempPath, safeClipPath)
-          swapped = true
-        } catch (renameErr) {
-          // Restore backup if rename failed
-          await rename(backupPath, safeClipPath)
-          backupCreated = false
-          throw renameErr
-        }
+        await rename(tempPath, safeClipPath)
+        swapped = true
       } finally {
         suppressFileWatcher = false
       }
@@ -3387,17 +3394,21 @@ ipcMain.handle(
       }
 
       // Step 6: Independently delete cached thumbnails and all audio tracks (1..6) so one error
-      // never skips cleaning the remaining cached files.
-      const cachePaths = [
-        ...(await getClipThumbnailPaths(clipId)),
-        ...getAllClipAudioCachePaths(clipId),
-      ]
-      const cacheCleanup = await Promise.allSettled(cachePaths.map(removeFileWithRetry))
-      cacheCleanup.forEach(result => {
-        if (result.status === 'rejected') {
-          console.error(`[Main] Failed to clean cached file for ${clipId}:`, result.reason)
-        }
-      })
+      // never skips cleaning the remaining cached files or fails a completed swap.
+      try {
+        const cachePaths = [
+          ...(await getClipThumbnailPaths(clipId)),
+          ...getAllClipAudioCachePaths(clipId),
+        ]
+        const cacheCleanup = await Promise.allSettled(cachePaths.map(removeFileWithRetry))
+        cacheCleanup.forEach(result => {
+          if (result.status === 'rejected') {
+            console.error(`[Main] Failed to clean cached file for ${clipId}:`, result.reason)
+          }
+        })
+      } catch (cacheErr) {
+        console.error(`[Main] Failed to list cached files for ${clipId}:`, cacheErr)
+      }
 
       console.log(`[Main] Trim in place complete: ${clipId}, new duration: ${newDuration}s`)
 
@@ -3418,19 +3429,35 @@ ipcMain.handle(
           // ignore cleanup error
         }
       }
-      // Restore or clean up our own backup file if swap did not finish
+      // Restore backup if the original is missing; NEVER delete the backup on failed rollback.
+      let preservedBackupPath: string | null = null
       if (backupCreated && !swapped && existsSync(backupPath)) {
+        suppressFileWatcher = true
         try {
           if (!existsSync(safeClipPath)) {
             await rename(backupPath, safeClipPath)
           } else {
-            await fsUnlinkAsync(backupPath)
+            preservedBackupPath = backupPath
+            console.error(
+              `[Main] Trim rollback skipped because destination exists; original backup preserved at: ${backupPath}`
+            )
           }
-        } catch {
-          // ignore cleanup error
+        } catch (restoreErr) {
+          preservedBackupPath = backupPath
+          console.error(
+            `[Main] Failed to restore trim backup; original backup preserved at: ${backupPath}`,
+            restoreErr
+          )
+        } finally {
+          suppressFileWatcher = false
         }
       }
       console.error('Failed to trim in place:', error)
+      if (preservedBackupPath) {
+        throw new Error(
+          `Trim failed and could not restore the original automatically. Your original clip backup was preserved at: ${preservedBackupPath}`
+        )
+      }
       throw error
     } finally {
       trimmingClips.delete(clipId)
@@ -3567,15 +3594,19 @@ app.whenReady().then(async () => {
           console.error('[Main] Failed to migrate', filename, error)
         }
       }
+    } catch (error) {
+      console.error('[Main] Failed to run startup cleanup:', error)
+    }
 
-      if (!isQuitting) {
+    if (!isQuitting) {
+      try {
         const exportCleanup = await runExportAutoDelete()
         if (exportCleanup.errors.length > 0) {
           console.warn('[Cleanup] Export auto-delete warnings:', exportCleanup.errors)
         }
+      } catch (error) {
+        console.error('[Main] Failed to run startup export auto-delete:', error)
       }
-    } catch (error) {
-      console.error('[Main] Failed to run startup cleanup:', error)
     }
   }, 5000) // Wait 5 seconds after startup to let backend initialize
 

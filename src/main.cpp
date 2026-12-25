@@ -230,10 +230,10 @@ void show_save_result()
     const std::string folder = result.path.substr(0, slash);
     std::string expected = config.output_path();
     std::replace(expected.begin(), expected.end(), '/', '\\');
-    while (expected.size() > 3 && expected.back() == '\\') expected.pop_back();
+    while (expected.size() > 2 && expected.back() == '\\') expected.pop_back();
     std::string actual = folder;
     std::replace(actual.begin(), actual.end(), '/', '\\');
-    while (actual.size() > 3 && actual.back() == '\\') actual.pop_back();
+    while (actual.size() > 2 && actual.back() == '\\') actual.pop_back();
     if (_stricmp(actual.c_str(), expected.c_str()) != 0) {
         tray.show_notification("Clip saved somewhere else", expected + " is full or not available. The clip is in " + actual, true);
     } else if (config.ui().show_notifications) {
@@ -267,7 +267,9 @@ int run(HINSTANCE instance, const std::string& command_line)
     LOG_INFO("ClipVault recorder starting from " + paths::exe_dir());
     install_crash_recovery(command_line);
     if (recent_crashes() || recent_hangs()) {
-        LOG_WARNING(std::string("Starting again after a ") + (recent_hangs() ? "hang" : "crash") +
+        const char* kind = (recent_crashes() && recent_hangs()) ? "hang or crash"
+                         : (recent_hangs() ? "hang" : "crash");
+        LOG_WARNING(std::string("Starting again after a ") + kind +
             "; see the crash report in " + paths::log_dir());
     }
 

@@ -96,22 +96,22 @@ public:
     {
         if (!pending_) return PollStatus::Idle;
 
-        StatePtr finished;
+        StatePtr state = pending_;
         bool valid = false;
         long result = 0;
         Session session{};
         {
-            std::lock_guard<std::mutex> lock(pending_->mutex);
-            if (pending_->done) {
-                finished = std::move(pending_);
-                valid = !finished->abandoned && finished->generation == generation_;
-                result = finished->result;
-                session = std::move(finished->session);
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if (state->done) {
+                pending_.reset();
+                valid = !state->abandoned && state->generation == generation_;
+                result = state->result;
+                session = std::move(state->session);
                 elapsed_ = 0.0f;
             } else {
                 elapsed_ += dt_seconds;
                 if (elapsed_ >= timeout_seconds) {
-                    pending_->abandoned = true;
+                    state->abandoned = true;
                     pending_.reset();
                     elapsed_ = 0.0f;
                     return PollStatus::TimedOut;

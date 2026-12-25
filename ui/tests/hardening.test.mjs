@@ -33,7 +33,10 @@ const bundle = file =>
 
 // Register the actual IPC handlers without running app.whenReady, a recorder or any subprocess.
 const code = bundle('main')
-async function setup(t, { ffmpeg = {}, fs = require('fs') } = {}) {
+async function setup(
+  t,
+  { ffmpeg = {}, fs = require('fs'), fsPromises = require('fs/promises') } = {}
+) {
   const dir = await mkdtemp(join(tmpdir(), 'clipvault-ipc-'))
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }))
   const root = join(dir, 'videos', 'ClipVault')
@@ -116,6 +119,7 @@ async function setup(t, { ffmpeg = {}, fs = require('fs') } = {}) {
       return { setStartWithWindows: async () => async () => {}, restartRecorder }
     if (id === 'fluent-ffmpeg') return ffmpeg
     if (id === 'fs') return fs
+    if (id === 'fs/promises') return fsPromises
     return require(id)
   }
   const api = new Function(
@@ -526,10 +530,12 @@ test('export auto-delete removes only expired exported MP4s and never touches fu
     errors: [],
   })
 
-  // Normal sweep deletes only the unprotected old MP4 in exported-clips.
+  // Normal sweep deletes only the unprotected old MP4 in exported-clips,
+  // and honors live protection callbacks checked right before each unlink.
   const sweep = await cleanupExpiredExports(root, 7, {
     now,
-    protectedPaths: [activeExport],
+    isProtected: candidates =>
+      candidates.some(p => p.toLowerCase().endsWith('protected_export.mp4')),
   })
   assert.equal(sweep.deletedCount, 1)
   assert.equal(sweep.freedBytes, 7)
@@ -539,10 +545,15 @@ test('export auto-delete removes only expired exported MP4s and never touches fu
     assert.equal(await readFile(kept, 'utf8'), 'payload')
   }
 
-  // Defaults are off / 7 days; turning it on via settings:save runs immediately without restarting recorder.
+  // Defaults are off / 7 days; oversized retention clamps to 365 instead of shrinking to 7.
   const current = await invoke('settings:get')
   assert.equal(current.export.auto_delete_enabled, false)
   assert.equal(current.export.auto_delete_days, 7)
+  await invoke('settings:save', {
+    ...current,
+    export: { ...current.export, auto_delete_enabled: false, auto_delete_days: 400 },
+  })
+  assert.equal((await invoke('settings:get')).export.auto_delete_days, 365)
   await writeFile(oldExport, 'pre-existing-export')
   await utimes(oldExport, tenDaysAgo, tenDaysAgo)
   const saved = await invoke('settings:save', {
@@ -646,6 +657,50 @@ test('trimInPlace validates paths, protects non-MP4 files, resets metadata on pr
   assert.equal(updatedMeta.favorite, true)
   await assert.rejects(readFile(track1), { code: 'ENOENT' })
   await assert.rejects(readFile(track2), { code: 'ENOENT' })
+})
+
+test('trimInPlace preserves the original backup when replacement and automatic rollback fail', async t => {
+  const { readdir } = await import('node:fs/promises')
+  const realFsPromises = require('node:fs/promises')
+  let renames = 0
+  let clipPath = ''
+  const fsPromises = {
+    ...realFsPromises,
+    rename: async (from, to) => {
+      renames += 1
+      if (renames === 1) return await realFsPromises.rename(from, to)
+      if (renames === 2) {
+        await writeFile(clipPath, 'colliding-file')
+        throw new Error('simulated swap failure')
+      }
+      return await realFsPromises.rename(from, to)
+    },
+  }
+  const ffmpeg = () => {
+    const command = new EventEmitter()
+    for (const method of ['seekInput', 'duration', 'outputOptions']) command[method] = () => command
+    command.save = out => {
+      void writeFile(out, 'trimmed').then(() => command.emit('end'))
+    }
+    return command
+  }
+  const { root, invoke } = await setup(t, { ffmpeg, fsPromises })
+  clipPath = join(root, 'rollback_clip.mp4')
+  await writeFile(clipPath, 'original-precious-data')
+
+  await assert.rejects(
+    invoke('editor:trimInPlace', {
+      clipId: 'rollback_clip',
+      clipPath,
+      trimStart: 0,
+      trimEnd: 5,
+    }),
+    /original clip backup was preserved at:/
+  )
+  const files = await readdir(root)
+  const backup = files.find(f => f.startsWith('rollback_clip.mp4.') && f.endsWith('.bak'))
+  assert.ok(backup, 'Original backup file must remain preserved on disk')
+  assert.equal(await readFile(join(root, backup), 'utf8'), 'original-precious-data')
 })
 
 test('clips:getList strips only the terminal .mp4 suffix and ignores unsafe IDs', async t => {

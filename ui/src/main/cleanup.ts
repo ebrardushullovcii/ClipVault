@@ -5,7 +5,7 @@
 
 import { unlink, readdir, lstat, realpath } from 'fs/promises'
 import { existsSync } from 'fs'
-import { join, basename, resolve, relative } from 'path'
+import { join, basename, dirname, resolve, relative } from 'path'
 import { parsePictureFile } from './clipCut'
 
 export const EXPORT_AUTO_DELETE_DEFAULT_DAYS = 7
@@ -18,9 +18,8 @@ export function normalizeExportAutoDeleteDays(value: unknown): number {
   const numeric = typeof value === 'number' ? value : Number.NaN
   if (!Number.isFinite(numeric)) return EXPORT_AUTO_DELETE_DEFAULT_DAYS
   const days = Math.floor(numeric)
-  if (days < EXPORT_AUTO_DELETE_MIN_DAYS || days > EXPORT_AUTO_DELETE_MAX_DAYS) {
-    return EXPORT_AUTO_DELETE_DEFAULT_DAYS
-  }
+  if (days < EXPORT_AUTO_DELETE_MIN_DAYS) return EXPORT_AUTO_DELETE_DEFAULT_DAYS
+  if (days > EXPORT_AUTO_DELETE_MAX_DAYS) return EXPORT_AUTO_DELETE_MAX_DAYS
   return days
 }
 
@@ -46,6 +45,7 @@ export async function permanentDelete(filePath: string): Promise<boolean> {
 export interface CleanupExpiredExportsOptions {
   now?: number
   protectedPaths?: Iterable<string>
+  isProtected?: (candidatePaths: readonly string[]) => boolean | Promise<boolean>
   isQuitting?: () => boolean
 }
 
@@ -101,6 +101,22 @@ export async function cleanupExpiredExports(
     return result
   }
 
+  let canonicalRoot: string
+  let canonicalExportDir: string
+  try {
+    canonicalRoot = await realpath(resolvedRoot)
+    canonicalExportDir = await realpath(exportedClipsPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return result
+    result.errors.push(error instanceof Error ? error.message : String(error))
+    return result
+  }
+
+  if (relative(canonicalRoot, canonicalExportDir) !== 'exported-clips') {
+    result.errors.push('Skipped exported-clips auto-delete: folder resolves outside the library.')
+    return result
+  }
+
   const protectedSet = new Set<string>()
   if (options.protectedPaths) {
     for (const candidate of options.protectedPaths) {
@@ -124,9 +140,6 @@ export async function cleanupExpiredExports(
     return result
   }
 
-  const canonicalExportDir =
-    protectedSet.size > 0 ? await realpath(exportedClipsPath).catch(() => null) : null
-
   for (const entry of entries) {
     if (isQuitting()) return result
     if (!entry.isFile() || entry.isSymbolicLink()) continue
@@ -140,17 +153,41 @@ export async function cleanupExpiredExports(
 
     const filePath = join(exportedClipsPath, entry.name)
     if (relative(exportedClipsPath, filePath) !== entry.name) continue
-    if (protectedSet.has(filePath.toLowerCase())) continue
+
+    const canonicalFilePath = join(canonicalExportDir, entry.name)
     if (
-      canonicalExportDir &&
-      protectedSet.has(join(canonicalExportDir, entry.name).toLowerCase())
+      protectedSet.has(filePath.toLowerCase()) ||
+      protectedSet.has(canonicalFilePath.toLowerCase())
     ) {
       continue
     }
 
+    // Re-verify directory identity right before each deletion so replacing exported-clips
+    // with a junction mid-sweep fails closed and can never touch full recordings.
+    let currentDirInfo
+    let currentCanonicalDir: string
+    try {
+      currentDirInfo = await lstat(exportedClipsPath)
+      currentCanonicalDir = await realpath(exportedClipsPath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return result
+      result.errors.push(error instanceof Error ? error.message : String(error))
+      return result
+    }
+    if (
+      !currentDirInfo.isDirectory() ||
+      currentDirInfo.isSymbolicLink() ||
+      currentCanonicalDir.toLowerCase() !== canonicalExportDir.toLowerCase()
+    ) {
+      result.errors.push('Aborted exported-clips auto-delete: folder changed during cleanup.')
+      return result
+    }
+
     let info
+    let verifiedRealPath: string
     try {
       info = await lstat(filePath)
+      verifiedRealPath = await realpath(filePath)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
       result.errors.push(`Failed to stat exported clip ${entry.name}: ${String(error)}`)
@@ -158,10 +195,18 @@ export async function cleanupExpiredExports(
     }
 
     if (!info.isFile() || info.isSymbolicLink() || info.nlink > 1) continue
+    if (dirname(verifiedRealPath).toLowerCase() !== canonicalExportDir.toLowerCase()) continue
     if (info.mtimeMs > cutoffMs) continue
 
+    if (
+      options.isProtected &&
+      (await options.isProtected([filePath, canonicalFilePath, verifiedRealPath]))
+    ) {
+      continue
+    }
+
     try {
-      await unlink(filePath)
+      await unlink(verifiedRealPath)
       result.deletedCount += 1
       result.freedBytes += info.size
     } catch (error) {

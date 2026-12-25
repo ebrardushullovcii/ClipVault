@@ -144,6 +144,8 @@ $BuildType = if ($Debug) { "Debug" } else { "Release" }
 
 $BuildProcess = [System.Diagnostics.Process]::GetCurrentProcess()
 $OriginalPriority = $BuildProcess.PriorityClass
+$OriginalCacheDir = $env:CCACHE_DIR
+$OriginalBaseDir = $env:CCACHE_BASEDIR
 Push-Location $BuildDir
 try {
     $BuildProcess.PriorityClass = 'BelowNormal'
@@ -151,6 +153,14 @@ try {
     $env:Path = "$($MinGW.BinDir);$env:Path"
     $env:CC = $MinGW.Gcc
     $env:CXX = $MinGW.Gxx
+    $Ccache = Get-Command ccache -CommandType Application -ErrorAction SilentlyContinue
+    if ($Ccache) {
+        if (!$env:CCACHE_DIR -and (Test-Path 'E:\dev-caches' -PathType Container)) {
+            $env:CCACHE_DIR = 'E:\dev-caches\ccache'
+        }
+        if (!$env:CCACHE_BASEDIR) { $env:CCACHE_BASEDIR = $ProjectRoot }
+    }
+
     # Make tracks CMake dependencies, but not our arguments or the optional OBS inputs.
     $ConfigureArgs = @(
         "..", "-G", "MinGW Makefiles", "-DCMAKE_BUILD_TYPE=$BuildType",
@@ -158,6 +168,7 @@ try {
     )
     $ConfigureKey = @(
         $ConfigureArgs
+        $Ccache.Source
         (Get-FileHash ..\CMakeLists.txt).Hash
         (Test-Path ..\third_party\obs-studio-src\build\rundir\release\64bit)
         (Test-Path ..\third_party\obs-download\obs-plugins\64bit\obs-nvenc.dll)
@@ -184,6 +195,8 @@ try {
         exit 1
     }
 } finally {
+    $env:CCACHE_DIR = $OriginalCacheDir
+    $env:CCACHE_BASEDIR = $OriginalBaseDir
     $BuildProcess.PriorityClass = $OriginalPriority
     Pop-Location
 }

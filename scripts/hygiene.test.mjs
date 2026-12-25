@@ -65,14 +65,18 @@ test('ESLint resolves identical rules, type projects and Node globals from both 
     'src/preload/index.ts',
     'src/renderer/App.tsx',
     'tests/streamingAudio.test.cjs',
+    'tests/clipCut.test.mjs',
   ]) {
     const [a, b] = await Promise.all(tools.map(tool => tool.calculateConfigForFile(join(ui, file))))
     assert.deepEqual(a.rules, b.rules, file)
     assert.deepEqual(a.languageOptions.globals, b.languageOptions.globals, file)
     assert.deepEqual(a.languageOptions.parserOptions, b.languageOptions.parserOptions, file)
-    if (file.endsWith('.cjs')) {
-      for (const name of ['require', 'process', 'console', '__dirname', 'setTimeout']) {
+    if (file.startsWith('tests/')) {
+      for (const name of ['process', 'console', 'setTimeout']) {
         assert.ok(name in a.languageOptions.globals, name)
+      }
+      for (const name of ['require', '__dirname', '__filename']) {
+        assert.equal(name in a.languageOptions.globals, file.endsWith('.cjs'), name)
       }
     } else {
       assert.equal(a.languageOptions.parserOptions.tsconfigRootDir, ui)
@@ -84,7 +88,10 @@ test('ESLint resolves identical rules, type projects and Node globals from both 
 test('ui-tool normalizes named files and rejects empty or out-of-scope runs', () => {
   const plan = (...args) => JSON.parse(run('scripts/ui-tool.mjs', '--dry-run', ...args))
   const file = 'src/main/main.ts'
-  for (const path of [file, './ui/' + file, 'ui\\src\\main\\main.ts', join(ui, file)]) {
+  const paths = [file, './ui/' + file, join(ui, file)]
+  if (process.platform === 'win32') paths.push('ui\\src\\main\\main.ts')
+  for (const tool of ['eslint', 'prettier']) assert.ok(existsSync(plan(tool, file).bin))
+  for (const path of paths) {
     assert.deepEqual(plan('prettier', '--check', path).args, ['--check', './' + file])
   }
   assert.throws(() => plan('eslint', '--fix'))

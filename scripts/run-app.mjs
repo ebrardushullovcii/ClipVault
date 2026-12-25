@@ -4,10 +4,10 @@
 import { fork, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { closeSync, existsSync, mkdirSync, openSync, realpathSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs'
 import { connect, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { readEnd } from './diagnostics.mjs'
@@ -16,6 +16,62 @@ import { processes } from './processes.mjs'
 const script = fileURLToPath(import.meta.url)
 const root = join(dirname(script), '..')
 const packaged = join(root, 'ui/release/win-unpacked/ClipVault.exe')
+
+// A new profile can have an existing junction anywhere above it. Resolve the
+// deepest existing ancestor and let broken links and access errors fail closed.
+function physicalPath(path) {
+  const missing = []
+  while (!lstatSync(path, { throwIfNoEntry: false })) {
+    if (dirname(path) === path) throw Error('Cannot resolve profile path')
+    missing.unshift(basename(path))
+    path = dirname(path)
+  }
+  return join(realpathSync.native(path), ...missing)
+}
+
+function contains(parent, path) {
+  const rel = relative(parent, path)
+  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)
+}
+
+function assertSafeProfile(profile) {
+  const { APPDATA, LOCALAPPDATA, USERPROFILE } = process.env
+  const roots = [APPDATA, LOCALAPPDATA, USERPROFILE && join(USERPROFILE, 'AppData')]
+    .filter(Boolean)
+    .map(path => resolve(path))
+  const check = path => {
+    if (roots.some(root => contains(root, path) || contains(path, root))) {
+      throw Error('Test profile overlaps live AppData. Choose a separate directory.')
+    }
+  }
+  check(profile)
+  roots.push(...roots.map(physicalPath))
+  check(physicalPath(profile))
+  // An otherwise separate profile may redirect an individual output.
+  for (const name of [
+    'appdata',
+    'appdata/ClipVault',
+    'appdata/ClipVault/settings.json',
+    'appdata/clipvault-ui',
+    'local',
+    'local/ClipVault',
+    'userdata',
+    'app.out.log',
+    'app.err.log',
+  ]) {
+    check(physicalPath(join(profile, name)))
+  }
+}
+
+export function assertWindowLaunch(running) {
+  const failure = running.find(p => p.error)
+  if (failure) throw Error(failure.error)
+  if (running.some(p => p.copy === 'installed' || p.role !== 'window')) {
+    throw Error(
+      'An installed copy or recorder may be active. Leave it running and use a Node stand-in.'
+    )
+  }
+}
 
 export function launchPlan({ exe, profile, debugPort, appArgs = [], env = process.env }) {
   const childEnv = { ...env }
@@ -51,11 +107,11 @@ async function supervise(options) {
       throw Error('Use the repo win-unpacked window or a Node stand-in')
     }
     // Electron starts a separate machine-wide recorder on startup.
-    if ((await processes(root)).some(p => p.role !== 'window')) {
-      throw Error('A recorder may be active. Leave it running and use a Node stand-in.')
-    }
+    if (process.platform !== 'win32') throw Error('Cannot check Windows processes on this platform')
+    assertWindowLaunch(await processes(root))
   }
 
+  assertSafeProfile(profile)
   const server = createServer()
   server.listen(endpoint(profile))
   await once(server, 'listening')
@@ -149,6 +205,11 @@ async function main([command, ...args]) {
   const profile = resolve(values.profile ?? join(root, '.cache/app-profile'))
   if (command === 'start') {
     const exe = resolve(values.exe ?? packaged)
+    if (exe === packaged) {
+      console.warn(
+        'The recorder can still use your real clips folder. Check output_path before launch.'
+      )
+    }
     const debugPort = values['debug-port'] === undefined ? undefined : Number(values['debug-port'])
     return start({ profile, exe, debugPort, appArgs })
   }
@@ -160,6 +221,7 @@ async function main([command, ...args]) {
   ) {
     throw Error('Usage: run-app.mjs start|status|stop [--profile DIR]')
   }
+  assertSafeProfile(profile)
   const state = await query(profile, 'status')
   if (command === 'stop') {
     if (!state) return { stopped: false }

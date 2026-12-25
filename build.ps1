@@ -46,6 +46,10 @@ Write-Host "=== ClipVault Build ===" -ForegroundColor Cyan
 # Check only the output this checkout would replace, before setup or cleanup.
 function Assert-BackendUnlocked {
     param([string]$Root)
+    # Windows PowerShell can inherit only PowerShell 7's module directories.
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        Import-Module "$PSHOME\Modules\CimCmdlets\CimCmdlets.psd1" -Scope Local -NoClobber -ErrorAction Stop
+    }
     $backend = Join-Path $Root 'bin\ClipVault.exe'
     $escaped = $backend.Replace('\', '\\').Replace("'", "\'")
     $locks = Get-CimInstance Win32_Process -Filter "ExecutablePath='$escaped'" -ErrorAction Stop |

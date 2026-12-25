@@ -1,17 +1,52 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { launchPlan, query } from './run-app.mjs'
+import { assertWindowLaunch, launchPlan, query } from './run-app.mjs'
+import { processes } from './processes.mjs'
 import { isRunning } from './diagnostics.mjs'
 
 const script = fileURLToPath(new URL('./run-app.mjs', import.meta.url))
+function sandbox() {
+  const dir = mkdtempSync(join(tmpdir(), 'clipvault profile-'))
+  const cleanup = () => rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+  // Windows TEMP is itself typically under the real LocalAppData.
+  const env = {
+    ...process.env,
+    USERPROFILE: join(dir, 'user'),
+    APPDATA: join(dir, 'roaming'),
+    LOCALAPPDATA: join(dir, 'local'),
+    ELECTRON_RUN_AS_NODE: '1',
+  }
+  const run = (profile, command, ...args) =>
+    JSON.parse(
+      execFileSync(process.execPath, [script, command, '--profile', profile, ...args], {
+        env,
+        stdio: 'pipe',
+        encoding: 'utf8',
+        timeout: 10000,
+        windowsHide: true,
+      })
+    )
+  return { dir, env, run, cleanup }
+}
+
 function fixture(t) {
-  const profile = mkdtempSync(join(tmpdir(), 'clipvault profile-'))
+  const box = sandbox()
+  const profile = join(box.dir, 'profile')
+  mkdirSync(profile)
   const report = join(profile, 'seen.json')
   const standIn = join(profile, 'stand-in.mjs')
   writeFileSync(
@@ -27,19 +62,10 @@ function fixture(t) {
     setTimeout(() => {}, 30000)
   `
   )
-  const run = (command, ...args) =>
-    JSON.parse(
-      execFileSync(process.execPath, [script, command, '--profile', profile, ...args], {
-        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-        stdio: 'pipe',
-        encoding: 'utf8',
-        timeout: 10000,
-        windowsHide: true,
-      })
-    )
+  const run = (...args) => box.run(profile, ...args)
   t.after(() => {
     run('stop')
-    rmSync(profile, { recursive: true, force: true, maxRetries: 5 })
+    box.cleanup()
   })
   return {
     profile,
@@ -60,7 +86,7 @@ test('launch removes case variants of inherited Electron and Windows profile var
   assert.equal(env.AppData, 'old')
 })
 
-test('start detaches, isolates data and scopes stop to its own Node child', async t => {
+test('start redirects AppData and scopes stop to its own Node child', async t => {
   const a = fixture(t)
   const b = fixture(t)
   const { pid } = a.start()
@@ -103,7 +129,83 @@ test('invalid target, bad port and stale metadata never authorize a launch or st
     () => run('start', '--exe', process.execPath, '--debug-port', '-1'),
     /port|argument/i
   )
+  for (const port of ['0', '70000']) {
+    assert.throws(
+      () => run('start', '--exe', process.execPath, '--debug-port', port),
+      /Invalid debug port/
+    )
+  }
 })
+
+test('profiles cannot overlap AppData or redirect outputs into live data', t => {
+  const { dir, env, run, cleanup } = sandbox()
+  t.after(cleanup)
+  const reject = profile =>
+    assert.throws(
+      () => run(profile, 'start', '--exe', process.execPath, '--', '-e', 'process.exit()', '--'),
+      /overlaps live AppData/
+    )
+  const appData = join(env.USERPROFILE, 'AppData')
+  const redirected = join(dir, 'redirected', 'roaming')
+  mkdirSync(redirected, { recursive: true })
+  symlinkSync(redirected, env.APPDATA, 'junction')
+  mkdirSync(env.LOCALAPPDATA)
+  mkdirSync(join(appData, 'Local'), { recursive: true })
+  reject(env.USERPROFILE)
+  reject(appData)
+  reject(env.APPDATA)
+  reject(join(env.LOCALAPPDATA, 'new'))
+  reject(join(dir, 'redirected'))
+  reject(join(redirected, 'new'))
+  if (process.platform === 'win32') reject(env.LOCALAPPDATA.toUpperCase())
+  const alias = join(dir, 'alias')
+  symlinkSync(appData, alias, 'junction')
+  reject(alias)
+  reject(join(alias, 'new', 'nested'))
+  assert.equal(existsSync(join(appData, 'new')), false)
+  const sibling = join(dir, 'local-test')
+  mkdirSync(sibling)
+  assert.equal(run(sibling, 'status').running, false)
+  symlinkSync(env.LOCALAPPDATA, join(sibling, 'local'), 'junction')
+  reject(sibling)
+  assert.throws(() => run(sibling, 'status'), /overlaps live AppData/)
+  assert.equal(existsSync(join(sibling, 'appdata')), false)
+  const nested = join(dir, 'nested')
+  mkdirSync(join(nested, 'appdata'), { recursive: true })
+  symlinkSync(redirected, join(nested, 'appdata', 'ClipVault'), 'junction')
+  reject(nested)
+})
+
+test('installed windows, recorders and unknown processes block unpacked launches', () => {
+  assertWindowLaunch([{ copy: 'win-unpacked', role: 'window' }])
+  for (const p of [
+    { copy: 'installed', role: 'window' },
+    { copy: 'dev bin', role: 'recorder' },
+    { copy: 'other', role: 'unknown' },
+  ]) {
+    assert.throws(() => assertWindowLaunch([p]), /may be active/)
+  }
+})
+
+test(
+  'process lookup must complete successfully even for zero matches',
+  {
+    skip: process.platform !== 'win32',
+  },
+  async () => {
+    const list = stdout => processes(process.cwd(), async () => ({ stdout }))
+    assert.deepEqual(await list('OK\r\n'), [])
+    for (const result of [
+      await list(''),
+      await list('bad row\nOK\n'),
+      await processes(process.cwd(), async () => {
+        throw Error('access denied')
+      }),
+    ]) {
+      assert.throws(() => assertWindowLaunch(result), /could not list processes/)
+    }
+  }
+)
 
 test('natural exit releases the profile for reuse', async t => {
   const { run, start } = fixture(t)

@@ -36,7 +36,7 @@ npm run package:portable
 
 Platform notes:
 
-Backend build and packaging scripts require Windows PowerShell. On macOS/Linux, you can work on the UI with:
+The backend build runs on Windows with PowerShell 7 or Windows PowerShell 5.1. On macOS/Linux, you can work on the UI with:
 
 ```bash
 npm --prefix ui install
@@ -48,7 +48,15 @@ npm --prefix ui run test:ui
 
 For named UI files, run `npm run lint:files -- ui/src/main/main.ts` or `npm run format:files -- ui/src/main/main.ts`. Both also accept paths relative to `ui/`. Formatting writes the named files. To check without writing, use `node scripts/ui-tool.mjs prettier --check ui/src/main/main.ts` from the root.
 
-Use a Windows runner for backend builds and packaging. Run `npm run doctor:agent` for environment and process diagnostics. For an authorized unpacked UI test, `node scripts/run-app.mjs start` uses a separate profile under `.cache/` and refuses to launch while a recorder is active. Use `status` or `stop` with the same profile. Stop targets only the launched window. The native recorder is a separate process with a machine-wide lock.
+Use a Windows runner for backend builds and packaging. Run `npm run doctor:agent` for environment and process diagnostics.
+
+### Testing the unpacked window
+
+For an authorized test, `node scripts/run-app.mjs start` uses `.cache/app-profile`. Keep any custom `--profile DIR` separate from AppData, including redirected folders. The launcher refuses to start the window if it detects an installed copy, a recorder or an unidentified process, or if the process check fails. Use `status` or `stop` with the same profile. Stop targets only the launched window. The native recorder runs separately with a machine-wide lock.
+
+**Recordings can still use your real clips folder.** Before starting, set `output_path` in the test profile's `appdata/ClipVault/settings.json` to a disposable directory. Otherwise the window and recorder default to `Videos/ClipVault` or `ClipVault` under your home folder when Videos is in OneDrive. The recorder uses `SHGetKnownFolderPath` for Videos and the fallback profile folder. Changing AppData does not redirect those folders.
+
+The launcher clears `ELECTRON_RUN_AS_NODE` and sets `APPDATA` and `LOCALAPPDATA` to the profile's `appdata` and `local` directories. Both processes prefer `APPDATA` for settings. The window falls back to Electron's `app.getPath('appData')`. The recorder prefers `LOCALAPPDATA` for logs and status and falls back to Windows known folders for missing AppData variables. The launcher passes `--user-data-dir` for Electron state such as window geometry and thumbnails. The window reads `app.getPath('userData')`, so verify the resolved location before relying on isolation.
 
 For agent-specific context, see [AGENTS.md](AGENTS.md).
 

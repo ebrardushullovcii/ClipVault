@@ -13,7 +13,7 @@ export function age(ms) {
 }
 
 // Window and recorder are both ClipVault.exe; the path tells them and their copies apart.
-export async function processes(root) {
+export async function processes(root, execute = run) {
   if (process.platform !== 'win32') return []
   const installed = join(process.env.LOCALAPPDATA ?? tmpdir(), 'Programs', 'ClipVault')
   const packaged = join(root, 'ui', 'release', 'win-unpacked')
@@ -22,10 +22,18 @@ export async function processes(root) {
   for (const name of Object.keys(environment)) {
     if (name.toLowerCase() === 'psmodulepath') delete environment[name]
   }
-  const script =
-    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Get-Process ClipVault -ErrorAction SilentlyContinue | ForEach-Object { '{0}|{1}|{2:o}' -f $_.Id, $_.Path, $_.StartTime }; exit 0"
+  // Get-Process -Name also errors for zero matches. Filter a successful query
+  // instead and require the completion line even when no ClipVault is running.
+  const script = `
+    $ErrorActionPreference = 'Stop'
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    Get-Process -ErrorAction Stop | Where-Object { $_.ProcessName -eq 'ClipVault' } | ForEach-Object {
+      '{0}|{1}|{2:o}' -f $_.Id, $_.Path, $_.StartTime
+    }
+    'OK'
+  `
   try {
-    const { stdout } = await run(
+    const { stdout } = await execute(
       join(
         process.env.SystemRoot ?? 'C:\\Windows',
         'System32',
@@ -36,26 +44,28 @@ export async function processes(root) {
       ['-NoProfile', '-NonInteractive', '-Command', script],
       { env: environment, windowsHide: true, timeout: 5000, encoding: 'utf8' }
     )
-    return stdout
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map(line => {
-        const [pid, path, started] = line.split('|')
-        const lower = (path ?? '').toLowerCase()
-        const copy = lower.startsWith(installed.toLowerCase() + '\\')
-          ? 'installed'
-          : lower.startsWith(packaged.toLowerCase() + '\\')
-            ? 'win-unpacked'
-            : lower.startsWith(join(root, 'bin').toLowerCase() + '\\')
-              ? 'dev bin'
-              : 'other'
-        const role = !path
-          ? 'unknown'
-          : /\\(resources\\)?bin\\clipvault\.exe$/.test(lower)
-            ? 'recorder'
-            : 'window'
-        return { pid: Number(pid), role, copy, path, started: age(Date.parse(started)) }
-      })
+    const lines = stdout.trimEnd().split(/\r?\n/)
+    if (lines.pop() !== 'OK') throw Error('incomplete process list')
+    return lines.map(line => {
+      const [pid, path, started, extra] = line.split('|')
+      if (!/^\d+$/.test(pid) || started === undefined || extra !== undefined) {
+        throw Error('invalid process entry')
+      }
+      const lower = path.toLowerCase()
+      const copy = lower.startsWith(installed.toLowerCase() + '\\')
+        ? 'installed'
+        : lower.startsWith(packaged.toLowerCase() + '\\')
+          ? 'win-unpacked'
+          : lower.startsWith(join(root, 'bin').toLowerCase() + '\\')
+            ? 'dev bin'
+            : 'other'
+      const role = !lower.endsWith('\\clipvault.exe')
+        ? 'unknown'
+        : /\\(resources\\)?bin\\clipvault\.exe$/.test(lower)
+          ? 'recorder'
+          : 'window'
+      return { pid: Number(pid), role, copy, path, started: age(Date.parse(started)) }
+    })
   } catch (error) {
     return [{ error: `could not list processes: ${error.message.split('\n')[0]}` }]
   }

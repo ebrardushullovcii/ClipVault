@@ -5,6 +5,12 @@ import reactPlugin from 'eslint-plugin-react'
 import reactHooksPlugin from 'eslint-plugin-react-hooks'
 import prettierPlugin from 'eslint-plugin-prettier'
 import prettierConfig from 'eslint-config-prettier'
+import { dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+// The tsconfig paths below belong to this folder, wherever ESLint is started
+// from (ui/, the repo root through ../eslint.config.js, or an editor).
+const here = dirname(fileURLToPath(import.meta.url))
 
 export default [
   // Base ESLint recommended rules
@@ -17,6 +23,7 @@ export default [
       parser: tsParser,
       parserOptions: {
         project: ['./tsconfig.json', './src/main/tsconfig.json', './src/preload/tsconfig.json'],
+        tsconfigRootDir: here,
         ecmaVersion: 2020,
         sourceType: 'module',
         ecmaFeatures: {
@@ -150,6 +157,48 @@ export default [
     },
   },
 
+  // Node tests in tests/. Without this every new test file needs its own
+  // /* global process, console, ... */ line before it lints.
+  {
+    files: ['tests/**/*.{cjs,mjs}'],
+    languageOptions: {
+      globals: {
+        console: 'readonly',
+        process: 'readonly',
+        Buffer: 'readonly',
+        setTimeout: 'readonly',
+        clearTimeout: 'readonly',
+        setInterval: 'readonly',
+        clearInterval: 'readonly',
+        setImmediate: 'readonly',
+        clearImmediate: 'readonly',
+        URL: 'readonly',
+        fetch: 'readonly',
+        Response: 'readonly',
+        DOMException: 'readonly',
+        AbortController: 'readonly',
+      },
+    },
+    rules: {
+      // The existing tests still name their globals in a comment.
+      'no-redeclare': ['error', { builtinGlobals: false }],
+    },
+  },
+
+  {
+    files: ['tests/**/*.cjs'],
+    languageOptions: {
+      sourceType: 'commonjs',
+      globals: {
+        module: 'readonly',
+        require: 'readonly',
+        exports: 'readonly',
+        __dirname: 'readonly',
+        __filename: 'readonly',
+      },
+    },
+  },
+
   // Prettier config to disable conflicting rules
   prettierConfig,
 
@@ -161,6 +210,7 @@ export default [
       'release/**',
       'build/**',
       '*.config.js',
+      '*.config.mjs',
       '*.config.ts',
       'vite.config.ts',
     ],

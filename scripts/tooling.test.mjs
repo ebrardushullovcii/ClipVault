@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -47,6 +47,8 @@ test('check runs both test folders and only enables caches on request', async t 
   )
   put('scripts/sample.test.mjs', "throw Error('script failure')")
   put('ui/tests/sample.test.mjs', "throw Error('ui failure')")
+  put('ui/tests/streamingAudio.test.cjs', "throw Error('audio failure')")
+  put('ui/tests/packagedRuntime.test.cjs', "throw Error('must not run Electron')")
   const args = file => readFileSync(file + '.args', 'utf8')
   const run = (...flags) =>
     exec(process.execPath, [check, ...flags], {
@@ -59,16 +61,47 @@ test('check runs both test folders and only enables caches on request', async t 
     assert.equal(error.code, 1)
     assert.match(error.stderr, /script failure/)
     assert.match(error.stderr, /ui failure/)
+    assert.match(error.stderr, /audio failure/)
     return true
   })
   assert.equal(args(types), '--clean')
   for (const file of [lint, format]) assert.doesNotMatch(args(file), /--cache/)
   put('scripts/sample.test.mjs', '')
   put('ui/tests/sample.test.mjs', '')
+  put('ui/tests/streamingAudio.test.cjs', '')
   const result = await run('--quick')
   assert.match(result.stderr, /cross-file/)
   assert.equal(args(types), '')
   for (const file of [lint, format]) assert.match(args(file), /--cache --cache-strategy content/)
+})
+
+test('agent preflight reports shell overrides without changing the profile', async t => {
+  const { dir, put } = fixture(t)
+  const file = put('sentinel.exe', 'never executed')
+  const { stdout } = await exec(
+    process.execPath,
+    [join(root, 'scripts/agent-preflight.mjs'), '--json'],
+    {
+      cwd: dir,
+      env: {
+        ...process.env,
+        APPDATA: dir,
+        LOCALAPPDATA: dir,
+        ELECTRON_RUN_AS_NODE: '1',
+        CLIPVAULT_FFMPEG: file,
+        CLIPVAULT_ELECTRON: join(dir, 'absent.exe'),
+      },
+      windowsHide: true,
+      timeout: 15000,
+    }
+  )
+  const report = JSON.parse(stdout)
+  assert.ok(report.electronRunAsNode)
+  assert.deepEqual(report.CLIPVAULT_FFMPEG, { set: true, found: true })
+  assert.deepEqual(report.CLIPVAULT_ELECTRON, { set: true, found: false })
+  assert.deepEqual(report.configChecks, { ok: true, issues: [] })
+  assert.ok(Array.isArray(report.processes))
+  assert.deepEqual(readdirSync(dir), ['sentinel.exe'])
 })
 
 test('status reads only selected recorder and settings fields and limits the log tail', async t => {

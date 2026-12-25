@@ -43,6 +43,25 @@ if ($env:CLIPVAULT_BUILD_JOBS) {
 
 Write-Host "=== ClipVault Build ===" -ForegroundColor Cyan
 
+# Check only the output this checkout would replace, before setup or cleanup.
+function Assert-BackendUnlocked {
+    param([string]$Root)
+    # Windows PowerShell can inherit only PowerShell 7's module directories.
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        Import-Module "$PSHOME\Modules\CimCmdlets\CimCmdlets.psd1" -Scope Local -NoClobber -ErrorAction Stop
+    }
+    $backend = Join-Path $Root 'bin\ClipVault.exe'
+    $escaped = $backend.Replace('\', '\\').Replace("'", "\'")
+    $locks = Get-CimInstance Win32_Process -Filter "ExecutablePath='$escaped'" -ErrorAction Stop |
+        Where-Object { $_.ExecutablePath -ieq $backend }
+    if ($locks) {
+        $ids = ($locks | ForEach-Object { $_.ProcessId }) -join ', '
+        throw "Build blocked: $backend is running (PID $ids). Close only this checkout's backend before rebuilding."
+    }
+}
+
+Assert-BackendUnlocked $ProjectRoot
+
 # Check for required tools
 function Check-Tool {
     param([string]$Name, [string]$Command)

@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync, existsSync } from 'node:fs'
 import { join, dirname } from 'node:path'
@@ -98,4 +99,44 @@ test('clip ID and path containment helpers reject Windows reserved device names 
     /const isPathWithinRoot[\s\S]{0,250}relativePath === ''/,
     'isPathWithinRoot in main.ts must remain inclusive of root equality (relativePath === "")'
   )
+})
+
+test('build preflight blocks only this checkout and reports the locking PID', {
+  skip: process.platform !== 'win32',
+}, () => {
+  // Parse build.ps1, then exercise only the preflight function against synthetic processes.
+  const script = String.raw`
+    $ErrorActionPreference = 'Stop'
+    $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $PWD 'build.ps1'), [ref]$null, [ref]$errors)
+    if ($errors) { throw ($errors -join ' ') }
+    $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+        $n.Name -eq 'Assert-BackendUnlocked' }, $false)
+    . ([scriptblock]::Create($fn.Extent.Text))
+    function Get-CimInstance {
+        param($ClassName, $Filter, $ErrorAction)
+        if ($ClassName -ne 'Win32_Process' -or $Filter -cne "ExecutablePath='C:\\work\\bin\\ClipVault.exe'") {
+            throw "Unexpected process query $Filter"
+        }
+        [pscustomobject]@{ ProcessId = 100; ExecutablePath = 'C:\other\bin\ClipVault.exe' }
+        [pscustomobject]@{ ProcessId = 101; ExecutablePath = 'C:\work\ui\release\win-unpacked\ClipVault.exe' }
+        if ($locked) { [pscustomobject]@{ ProcessId = 123; ExecutablePath = 'C:\WORK\bin\ClipVault.exe' } }
+    }
+    $locked = $false
+    Assert-BackendUnlocked 'C:\work'
+    $locked = $true
+    try {
+        Assert-BackendUnlocked 'C:\work'
+        throw 'Expected a lock error'
+    } catch {
+        if ($_.Exception.Message -notmatch '\(PID 123\)') { throw }
+    }
+    exit 0
+  `
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    cwd: root,
+    windowsHide: true,
+    timeout: 10000,
+  })
 })

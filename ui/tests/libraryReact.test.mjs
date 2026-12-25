@@ -51,6 +51,21 @@ async function mount(t, component, props = {}, options) {
   return root
 }
 
+test('a publish between render and the first subscription is visible immediately', async t => {
+  const { createBatchedCache } = renderer({})('utils/batchedCache.ts')
+  const cache = createBatchedCache({ picture: 'old' })
+  const seen = []
+  await mount(t, () => {
+    seen.push(cache.useSnapshot().picture)
+    React.useLayoutEffect(() => {
+      cache.values.picture = 'fresh'
+      cache.publish()
+    }, [])
+    return null
+  })
+  assert.deepEqual(seen, ['old', 'fresh'])
+})
+
 test('bursts publish one snapshot per cache, and the last unmount preserves pending changes', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const load = renderer({
@@ -98,8 +113,8 @@ test('forced refresh invalidates pending cuts, old metadata and the initial disk
   const calls = []
   const load = renderer({
     getExistingThumbnails: () => disk.promise,
-    generateThumbnail: async (_, path, cut, visible = true) => {
-      calls.push([cut, visible])
+    generateThumbnail: async (_, path, cut, visible = true, force = false) => {
+      calls.push([cut, visible, force])
       return path === 'old' ? old.promise : 'fresh.jpg'
     },
     getVideoMetadata: async path => (path === 'old' ? old.promise : { duration: 10 }),
@@ -115,10 +130,11 @@ test('forced refresh invalidates pending cuts, old metadata and the initial disk
   const facts = state.fetchMetadata('clip', 'old')
   await state.generateThumbnail('clip', 'old', 2000)
   assert.deepEqual(calls, [
-    [2000, false],
-    [2000, true],
+    [2000, false, false],
+    [2000, true, false],
   ])
   await state.generateThumbnail('clip', 'new', 0, true)
+  assert.deepEqual(calls.at(-1), [0, true, true])
   await state.fetchMetadata('clip', 'new', true)
   await act(async () => {
     old.resolve('stale')
@@ -130,6 +146,67 @@ test('forced refresh invalidates pending cuts, old metadata and the initial disk
   assert.equal(state.metadata.clip.duration, 10)
   assert.match(state.thumbnails.clip[0], /^fresh\.jpg\?v=/)
   assert.equal(state.thumbnails.clip[2000], undefined)
+})
+
+test('duplicate clips:new preserves a loaded clip until a real removal and re-add', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const listeners = new Map()
+  const loaded = { ...clip, metadata: { game: 'Game' } }
+  const { useClipEvents } = renderer({
+    on: (name, listener) => {
+      listeners.set(name, listener)
+      return () => listeners.delete(name)
+    },
+    getClip: async () => null,
+  })('hooks/useClipEvents.ts')
+  const noop = async () => {}
+  let clips
+  await mount(t, () => {
+    const [list, setList] = React.useState([loaded])
+    useClipEvents(setList, noop, noop)
+    clips = list
+    return null
+  })
+  await act(async () => listeners.get('clips:new')(loaded))
+  assert.equal(clips[0], loaded)
+  await act(async () => {
+    listeners.get('clips:removed')(loaded)
+    listeners.get('clips:new')(loaded)
+    t.mock.timers.tick(100)
+  })
+  assert.equal(clips[0].size, 0)
+  assert.equal(clips[0].metadata, null)
+})
+
+test('imports share background pictures while a trim forces a visible regeneration', async t => {
+  const listeners = new Map()
+  const calls = []
+  const load = renderer({
+    on: (name, listener) => {
+      listeners.set(name, listener)
+      return () => listeners.delete(name)
+    },
+    getClip: async () => clip,
+    getExistingThumbnails: async () => ({}),
+    generateThumbnail: async (...args) => {
+      calls.push(args)
+      return 'game.jpg'
+    },
+  })
+  const { useClipEvents } = load('hooks/useClipEvents.ts')
+  const { useThumbnails } = load('hooks/useThumbnails.ts')
+  const noop = async () => {}
+  await mount(t, () => {
+    const { generateThumbnail } = useThumbnails()
+    useClipEvents(noop, generateThumbnail, noop)
+    return null
+  })
+  await act(async () => listeners.get('clips:new')(clip))
+  await act(async () => listeners.get('clip:trimmed')(clip))
+  assert.deepEqual(calls, [
+    [clip.id, clip.path, 0, false, false],
+    [clip.id, clip.path, 0, true, true],
+  ])
 })
 
 test('bulk arrivals, delete echoes and re-created files settle once per batch', async t => {

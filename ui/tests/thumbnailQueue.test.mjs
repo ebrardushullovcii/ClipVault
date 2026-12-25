@@ -37,6 +37,33 @@ test('one writer per picture, newest visible first, including promoted backgroun
   assert.equal(queue.runningFor('old'), undefined)
 })
 
+test('a forced refresh waits for the active writer and gives later requests its fresh result', async () => {
+  const queue = new ThumbnailQueue()
+  const old = Promise.withResolvers()
+  const order = []
+  const first = queue.enqueue('a', 'a.jpg', true, async () => {
+    await old.promise
+    order.push('old')
+    return 'before trim'
+  })
+  await Promise.resolve()
+  const fresh = queue.enqueue(
+    'a',
+    'a.jpg',
+    false,
+    async () => {
+      order.push('fresh')
+      return 'after trim'
+    },
+    true
+  )
+  assert.equal(queue.enqueue('a', 'a.jpg', true, assert.fail), fresh)
+  old.resolve()
+  assert.equal(await first, 'before trim')
+  assert.equal(await fresh, 'after trim')
+  assert.deepEqual(order, ['old', 'fresh'])
+})
+
 test('continuous visible requests cannot starve background or older cards', async () => {
   const queue = new ThumbnailQueue()
   const order = []
@@ -95,6 +122,51 @@ function loadWorker(dependencies) {
   )(...Object.values(dependencies))
 }
 
+function fakeEncoder(run) {
+  let end
+  const command = {
+    inputOptions: () => command,
+    outputOptions: () => command,
+    output: () => command,
+    on: (name, fn) => {
+      if (name === 'end') end = fn
+      return command
+    },
+    run: () => run(end),
+  }
+  return command
+}
+
+test('a forced worker replaces the picture written by the overlapping pre-trim job', async () => {
+  const started = Promise.withResolvers()
+  const writes = []
+  let generations = 0
+  const worker = loadWorker({
+    thumbnailQueue: new ThumbnailQueue(),
+    ensureSafeClipThumbnailPath: pictureFile,
+    ensureSafeClipVideoPath: id => id + '.mp4',
+    resolve: path => path,
+    basename: path => path,
+    deletingClips: new Set(),
+    existsSync: path => path.endsWith('.mp4') || writes.length > 0,
+    thumbnailsPath: 'thumbs',
+    mkdir: async () => {},
+    ffmpeg: () =>
+      fakeEncoder(end => {
+        if (++generations === 1) started.resolve(end)
+        else end()
+      }),
+    rename: async () => writes.push(generations),
+    pictureListing: null,
+  })
+  const first = worker.generateClipThumbnail('a', 'a.mp4')
+  const finishFirst = await started.promise
+  const fresh = worker.generateClipThumbnail('a', 'a.mp4', 0, true, true)
+  finishFirst()
+  await Promise.all([first, fresh])
+  assert.deepEqual(writes, [1, 2])
+})
+
 test('startup lists each folder once, bounds metadata reads and shares the visible worker', async () => {
   const ids = Array.from({ length: 130 }, (_, i) => 'clip' + i)
   const metadataDir = join('clips', 'clips-metadata')
@@ -144,23 +216,11 @@ test('startup lists each folder once, bounds metadata reads and shares the visib
     },
     existsSync: path => path.endsWith('.mp4') || made.includes(path),
     mkdir: async () => {},
-    ffmpeg: () => {
-      let end
-      const command = {
-        inputOptions: () => command,
-        outputOptions: () => command,
-        output: () => command,
-        on: (name, fn) => {
-          if (name === 'end') end = fn
-          return command
-        },
-        run: () => {
-          queued.resolve()
-          void block.promise.then(end)
-        },
-      }
-      return command
-    },
+    ffmpeg: () =>
+      fakeEncoder(end => {
+        queued.resolve()
+        void block.promise.then(end)
+      }),
     rename: async (_, file) => {
       made.push(file)
     },

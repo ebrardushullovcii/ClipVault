@@ -1,6 +1,7 @@
 interface Job {
   clipId: string
   path: string
+  make: () => Promise<string>
   start: () => void
   result: Promise<string>
 }
@@ -23,22 +24,27 @@ export class ThumbnailQueue {
     clipId: string,
     path: string,
     requested: boolean,
-    make: () => Promise<string>
+    make: () => Promise<string>,
+    forceRefresh = false
   ): Promise<string> {
-    if (this.active?.path === path) return this.active.result
     let job = this.waiting.get(path)
+    // An active writer may still be decoding the pre-trim file. Queue one
+    // replacement behind it and let later requests promote that replacement.
+    if (!job && !forceRefresh && this.active?.path === path) return this.active.result
     if (!job) {
       let start!: () => void
       const result = new Promise<void>(resolve => {
         start = resolve
       })
-        .then(make)
+        .then(() => job!.make())
         .finally(() => {
           this.active = undefined
           this.advance()
         })
-      job = { path, clipId, start, result }
+      job = { path, clipId, make, start, result }
       this.waiting.set(path, job)
+    } else if (forceRefresh) {
+      job.make = make
     }
     if (requested) {
       // A card coming back into view promotes its job without starting a second writer.

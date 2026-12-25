@@ -315,7 +315,8 @@ export interface ElectronAPI {
     clipId: string,
     videoPath: string,
     cutMs: number,
-    visible?: boolean
+    visible?: boolean,
+    forceRefresh?: boolean
   ) => Promise<string>
   getExistingThumbnails: () => Promise<{ [clipId: string]: { [cutMs: number]: string } }>
   getVideoMetadata: (videoPath: string) => Promise<VideoMetadata>

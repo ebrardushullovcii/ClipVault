@@ -12,7 +12,7 @@ interface UseThumbnailsReturn {
     clipId: string,
     videoPath: string,
     cutMs: number,
-    force?: boolean,
+    refresh?: boolean | 'fromDisk',
     visible?: boolean
   ) => Promise<string | undefined>
   isLoading: boolean
@@ -60,10 +60,10 @@ export const useThumbnails = (): UseThumbnailsReturn => {
       clipId: string,
       videoPath: string,
       cutMs: number,
-      force = false,
+      refresh: boolean | 'fromDisk' = false,
       visible = true
     ): Promise<string | undefined> => {
-      if (force) {
+      if (refresh) {
         if (!initialized) invalidatedDuringLoad.add(clipId)
         pending.delete(clipId)
         if (cache.values[clipId]) {
@@ -88,11 +88,12 @@ export const useThumbnails = (): UseThumbnailsReturn => {
           clipId,
           videoPath,
           cutMs,
-          visible
+          visible,
+          refresh === true
         )
         // A trim invalidates every cut, including requests still in flight.
         if (pending.get(clipId) !== cuts) return undefined
-        const url = force ? `${generatedUrl}?v=${Date.now()}` : generatedUrl
+        const url = refresh ? `${generatedUrl}?v=${Date.now()}` : generatedUrl
         cache.values[clipId] = { ...cache.values[clipId], [cutMs]: url }
         globalFailedSet.delete(clipId)
         cache.publish()

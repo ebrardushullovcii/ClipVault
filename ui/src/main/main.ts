@@ -1687,7 +1687,10 @@ let pictureListing: { byClip: Promise<Map<string, string[]>>; listedAt: number }
 const getClipThumbnailPathsForDelete = async (clipId: string): Promise<string[]> => {
   if (!pictureListing || Date.now() - pictureListing.listedAt > PICTURE_LISTING_MS) {
     const byClip = readdir(thumbnailsPath)
-      .catch(() => [])
+      .catch(() => {
+        if (pictureListing?.byClip === byClip) pictureListing = null
+        return []
+      })
       .then(files => {
         const pictures = new Map<string, string[]>()
         for (const file of files) {
@@ -2430,18 +2433,19 @@ function generateClipThumbnail(
   clipId: string,
   videoPath: string,
   cutMs = 0,
-  requested = false
+  requested = false,
+  forceRefresh = false
 ): Promise<string> {
   const thumbnailPath = ensureSafeClipThumbnailPath(clipId, cutMs)
   const expectedVideoPath = ensureSafeClipVideoPath(clipId)
   if (resolve(videoPath).toLowerCase() !== resolve(expectedVideoPath).toLowerCase()) {
     return Promise.reject(new Error('Thumbnail path does not match the clip.'))
   }
-  return thumbnailQueue.enqueue(clipId, thumbnailPath, requested, async () => {
+  const make = async () => {
     if (deletingClips.has(clipId)) throw new Error('Clip is being deleted.')
     if (!existsSync(expectedVideoPath)) throw new Error('Clip no longer exists.')
     const url = 'clipvault://thumb/' + encodeURIComponent(basename(thumbnailPath))
-    if (existsSync(thumbnailPath)) return url
+    if (!forceRefresh && existsSync(thumbnailPath)) return url
     await mkdir(thumbnailsPath, { recursive: true })
     // The recorder can be making the same thumbnail, so only ever show finished files.
     const partialPath = `${thumbnailPath}.partial`
@@ -2481,20 +2485,22 @@ function generateClipThumbnail(
       return url
     } catch (error) {
       await removeFileWithRetry(partialPath).catch(() => {})
-      if (existsSync(thumbnailPath)) return url
+      if (!forceRefresh && existsSync(thumbnailPath)) return url
       throw error
     }
-  })
+  }
+  return thumbnailQueue.enqueue(clipId, thumbnailPath, requested, make, forceRefresh)
 }
 
 ipcMain.handle(
   'clips:generateThumbnail',
-  (_, clipId: string, videoPath: string, cutMs: unknown, visible = true) =>
+  (_, clipId: string, videoPath: string, cutMs: unknown, visible = true, forceRefresh = false) =>
     generateClipThumbnail(
       clipId,
       videoPath,
       Number.isSafeInteger(cutMs) ? Number(cutMs) : 0,
-      visible
+      visible,
+      forceRefresh
     )
 )
 

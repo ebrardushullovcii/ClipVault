@@ -1003,28 +1003,30 @@ export const Library: React.FC<LibraryProps> = ({
 
     stopHoverPreview()
     setIsBulkDeleting(true)
-    beginDelete()
     const deleted: string[] = []
     const failed: string[] = []
 
-    for (const clip of selectedClips) {
-      try {
-        const result = await window.electronAPI.deleteClip(clip.id)
-        if (result?.success) {
-          deleted.push(clip.filename)
-        } else {
+    beginDelete()
+    try {
+      for (const clip of selectedClips) {
+        try {
+          const result = await window.electronAPI.deleteClip(clip.id)
+          if (result?.success) {
+            deleted.push(clip.filename)
+          } else {
+            failed.push(clip.filename)
+          }
+        } catch (error) {
+          console.error('[Library] Failed to delete clip:', error)
           failed.push(clip.filename)
         }
-      } catch (error) {
-        console.error('[Library] Failed to delete clip:', error)
-        failed.push(clip.filename)
       }
+    } finally {
+      finishDelete(deleted)
+      setIsBulkDeleting(false)
+      setShowDeleteConfirm(false)
+      clearSelection()
     }
-
-    finishDelete(deleted)
-    setIsBulkDeleting(false)
-    setShowDeleteConfirm(false)
-    clearSelection()
 
     if (failed.length > 0) {
       showBulkMessage(`Failed to delete ${failed.length} clips`)

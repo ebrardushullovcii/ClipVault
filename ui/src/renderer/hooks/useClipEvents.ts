@@ -5,6 +5,9 @@ import type { useThumbnails } from './useThumbnails'
 import type { useVideoMetadata } from './useVideoMetadata'
 
 type Refresh = { timer?: ReturnType<typeof setTimeout> }
+type Change = { clip: ClipInfo; insertOnly: boolean } | null
+
+const clipId = (filename: string) => filename.replace(/\.mp4$/i, '')
 
 // The first watcher event is immediate. Group bursts (including asynchronous
 // getClip replies) by filename so we filter, sort and render once per batch.
@@ -15,7 +18,7 @@ export function useClipEvents(
   generateThumbnail: ReturnType<typeof useThumbnails>['generateThumbnail'],
   fetchMetadata: ReturnType<typeof useVideoMetadata>['fetchMetadata']
 ) {
-  const changes = useRef(new Map<string, ClipInfo | null>())
+  const changes = useRef(new Map<string, Change>())
   const refreshes = useRef(new Map<string, Refresh>())
   // A file can be removed and re-created under the same name before a
   // multi-clip delete completes. Only an actual re-add overrides that delete.
@@ -33,22 +36,23 @@ export function useClipEvents(
       let changed = false
       for (const clip of prev) {
         const next = remaining.get(clip.filename)
-        if (next === undefined) kept.push(clip)
+        if (next === undefined || next?.insertOnly) kept.push(clip)
         else {
-          remaining.delete(clip.filename)
-          if (next) kept.push(next)
+          if (next) kept.push(next.clip)
           changed = true
         }
+        if (next !== undefined) remaining.delete(clip.filename)
       }
-      const added = [...remaining.values()].filter((clip): clip is ClipInfo => !!clip)
+      const added: ClipInfo[] = []
+      for (const change of remaining.values()) if (change) added.push(change.clip)
       return added.length ? [...added.reverse(), ...kept] : changed ? kept : prev
     })
   }, [setClips])
 
   useEffect(() => {
     const pending = refreshes.current
-    const report = (filename: string, clip: ClipInfo | null) => {
-      changes.current.set(filename, clip)
+    const report = (filename: string, clip: ClipInfo | null, insertOnly = false) => {
+      changes.current.set(filename, clip ? { clip, insertOnly } : null)
       if (timer.current || readded.current) return
       flush()
       timer.current = setTimeout(flush, BATCH_MS)
@@ -63,7 +67,7 @@ export function useClipEvents(
       const request: Refresh = {}
       pending.set(filename, request)
       const load = async (attempt: number) => {
-        const clip = await window.electronAPI.getClip(filename.slice(0, -4)).catch(error => {
+        const clip = await window.electronAPI.getClip(clipId(filename)).catch(error => {
           console.error('[Library] Failed to refresh clip:', error)
           return null
         })
@@ -72,8 +76,14 @@ export function useClipEvents(
         if (clip && clip.size > 0) {
           pending.delete(filename)
           report(filename, clip)
-          // Bulk imports are background work until a visible card asks for them.
-          void generateThumbnail(clip.id, clip.path, pictureCutMs(clip.metadata), true, trimmed)
+          // Imports share the watcher's background writer. Trims need a fresh frame.
+          void generateThumbnail(
+            clip.id,
+            clip.path,
+            pictureCutMs(clip.metadata),
+            trimmed ? true : 'fromDisk',
+            trimmed
+          )
           void fetchMetadata(clip.id, clip.path, true)
         } else if (attempt < 2) {
           request.timer = setTimeout(() => void load(attempt + 1), 1000)
@@ -85,17 +95,25 @@ export function useClipEvents(
     const unsubscribeNew = window.electronAPI.on('clips:new', (data: unknown) => {
       const { filename, path } = data as { filename: string; path: string }
       if (pending.has(filename)) return
-      if (changes.current.get(filename) === null) readded.current?.add(filename)
-      const now = new Date().toISOString()
-      report(filename, {
-        id: filename.slice(0, -4),
-        filename,
-        path,
-        size: 0,
-        createdAt: now,
-        modifiedAt: now,
-        metadata: null,
-      })
+      const previous = changes.current.get(filename)
+      if (previous === null) readded.current?.add(filename)
+      // A duplicate add must preserve both listed clips and unflushed getClip replies.
+      if (!previous) {
+        const now = new Date().toISOString()
+        report(
+          filename,
+          {
+            id: clipId(filename),
+            filename,
+            path,
+            size: 0,
+            createdAt: now,
+            modifiedAt: now,
+            metadata: null,
+          },
+          previous !== null
+        )
+      }
       refresh(filename, false)
     })
     const unsubscribeRemoved = window.electronAPI.on('clips:removed', (data: unknown) => {

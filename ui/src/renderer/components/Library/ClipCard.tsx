@@ -123,7 +123,6 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
 
               if (!hasAttemptedRef.current || shouldRetry) {
                 setIsVisible(true)
-                hasAttemptedRef.current = true
 
                 // Load thumbnail and metadata
                 timeoutRef.current = setTimeout(async () => {
@@ -133,6 +132,7 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
                     const key = `${clip.path}/${cutMs}`
                     const request = !isThumbnailCurrent && requestedPicture.current !== key
                     if (!request && metadata) return
+                    hasAttemptedRef.current = true
                     retryCountRef.current++
                     if (request) requestedPicture.current = key
                     await Promise.all([

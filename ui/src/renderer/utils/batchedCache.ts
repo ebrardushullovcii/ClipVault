@@ -25,6 +25,8 @@ export function createBatchedCache<T extends object>(values: T) {
   }
 
   const subscribe = (listener: () => void) => {
+    // A publish between render and the first subscription had no timer.
+    if (!listeners.size && dirty) flush()
     listeners.add(listener)
     return () => {
       listeners.delete(listener)

@@ -14,6 +14,9 @@
 .PARAMETER Setup
     First-time setup (clone OBS, build libobs)
 
+.NOTES
+    Set CLIPVAULT_BUILD_JOBS to override the default of four parallel jobs.
+
 .EXAMPLE
     .\build.ps1
     .\build.ps1 -Clean
@@ -30,6 +33,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = $PSScriptRoot
+$Jobs = 4
+if ($env:CLIPVAULT_BUILD_JOBS) {
+    if ($env:CLIPVAULT_BUILD_JOBS -notmatch '^[1-9][0-9]*$') {
+        throw "CLIPVAULT_BUILD_JOBS must be a positive integer"
+    }
+    $Jobs = [int]$env:CLIPVAULT_BUILD_JOBS
+}
 
 Write-Host "=== ClipVault Build ===" -ForegroundColor Cyan
 
@@ -130,29 +140,64 @@ if (!(Test-Path $BuildDir)) {
 }
 
 # Configure
-Write-Host "`n[Configure] Running CMake..."
 $BuildType = if ($Debug) { "Debug" } else { "Release" }
 
+$BuildProcess = [System.Diagnostics.Process]::GetCurrentProcess()
+$OriginalPriority = $BuildProcess.PriorityClass
+$OriginalCacheDir = $env:CCACHE_DIR
+$OriginalBaseDir = $env:CCACHE_BASEDIR
 Push-Location $BuildDir
 try {
+    $BuildProcess.PriorityClass = 'BelowNormal'
     # Explicitly specify MinGW compilers to avoid Clang being picked up
     $env:Path = "$($MinGW.BinDir);$env:Path"
     $env:CC = $MinGW.Gcc
     $env:CXX = $MinGW.Gxx
-    cmake .. -G "MinGW Makefiles" "-DCMAKE_BUILD_TYPE=$BuildType" -DCMAKE_C_COMPILER="$($MinGW.Gcc)" -DCMAKE_CXX_COMPILER="$($MinGW.Gxx)"
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "ERROR: CMake configuration failed" -ForegroundColor Red
-        exit 1
+    $Ccache = Get-Command ccache -CommandType Application -ErrorAction SilentlyContinue
+    if ($Ccache) {
+        if (!$env:CCACHE_DIR -and (Test-Path 'E:\dev-caches' -PathType Container)) {
+            $env:CCACHE_DIR = 'E:\dev-caches\ccache'
+        }
+        if (!$env:CCACHE_BASEDIR) { $env:CCACHE_BASEDIR = $ProjectRoot }
+    }
+
+    # Make tracks CMake dependencies, but not our arguments or the optional OBS inputs.
+    $ConfigureArgs = @(
+        "..", "-G", "MinGW Makefiles", "-DCMAKE_BUILD_TYPE=$BuildType",
+        "-DCMAKE_C_COMPILER=$env:CC", "-DCMAKE_CXX_COMPILER=$env:CXX"
+    )
+    $ConfigureKey = @(
+        $ConfigureArgs
+        $Ccache.Source
+        (Get-FileHash ..\CMakeLists.txt).Hash
+        (Test-Path ..\third_party\obs-studio-src\build\rundir\release\64bit)
+        (Test-Path ..\third_party\obs-download\obs-plugins\64bit\obs-nvenc.dll)
+    ) -join '|'
+    $Stamp = ".configure-stamp"
+    if (!(Test-Path Makefile) -or !(Test-Path CMakeCache.txt) -or !(Test-Path $Stamp) -or
+        (Get-Content $Stamp -Raw) -ne "$ConfigureKey|$((Get-FileHash CMakeCache.txt).Hash)") {
+        Write-Host "`n[Configure] Running CMake..."
+        cmake @ConfigureArgs
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "ERROR: CMake configuration failed" -ForegroundColor Red
+            exit 1
+        }
+        Set-Content $Stamp "$ConfigureKey|$((Get-FileHash CMakeCache.txt).Hash)" -NoNewline
+    } else {
+        Write-Host "`n[Configure] Reusing $BuildType Makefile"
     }
 
     # Build
-    Write-Host "`n[Build] Compiling..."
-    cmake --build . --parallel
+    Write-Host "`n[Build] Compiling ($Jobs jobs, $($BuildProcess.PriorityClass))..."
+    cmake --build . --parallel $Jobs
     if ($LASTEXITCODE -ne 0) {
         Write-Host "ERROR: Build failed" -ForegroundColor Red
         exit 1
     }
 } finally {
+    $env:CCACHE_DIR = $OriginalCacheDir
+    $env:CCACHE_BASEDIR = $OriginalBaseDir
+    $BuildProcess.PriorityClass = $OriginalPriority
     Pop-Location
 }
 
@@ -193,11 +238,17 @@ foreach ($asset in $IconAssets) {
 }
 
 # Stamp the backend executable with the app icon for Explorer/Task Manager.
-Write-Host "`n[Resource] Updating backend executable icon..."
 $BackendExe = Join-Path $ProjectRoot "bin\ClipVault.exe"
 $AppIcon = Join-Path $ProjectRoot "ui\public\icons\icon.ico"
+$IconStamp = Join-Path $BuildDir ".icon-stamp"
+function Get-IconStamp {
+    return "$((Get-FileHash $BackendExe).Hash)|$((Get-FileHash $AppIcon).Hash)"
+}
 $Node = Get-Command node -ErrorAction SilentlyContinue
-if ($Node -and (Test-Path $BackendExe) -and (Test-Path $AppIcon)) {
+if ((Test-Path $BackendExe) -and (Test-Path $AppIcon) -and (Test-Path $IconStamp) -and
+    (Get-Content $IconStamp -Raw) -eq (Get-IconStamp)) {
+    Write-Host "`n[Resource] Backend icon already set"
+} elseif ($Node -and (Test-Path $BackendExe) -and (Test-Path $AppIcon)) {
     Push-Location $ProjectRoot
     try {
         & $Node.Source -e "const path = require('path'); const rcedit = require('rcedit'); const exePath = path.resolve(process.argv[1]); const iconPath = path.resolve(process.argv[2]); rcedit(exePath, { icon: iconPath }).catch(err => { console.error(err); process.exit(1); });" "$BackendExe" "$AppIcon"
@@ -205,6 +256,7 @@ if ($Node -and (Test-Path $BackendExe) -and (Test-Path $AppIcon)) {
         Pop-Location
     }
     if ($LASTEXITCODE -eq 0) {
+        Set-Content $IconStamp (Get-IconStamp) -NoNewline
         Write-Host "  Updated: ClipVault.exe icon" -ForegroundColor Gray
     } else {
         Write-Host "  WARNING: Failed to update ClipVault.exe icon via rcedit" -ForegroundColor Yellow

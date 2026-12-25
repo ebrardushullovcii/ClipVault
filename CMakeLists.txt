@@ -5,6 +5,16 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Leave RC, linking and explicitly configured C++ launchers alone. Recheck
+# PATH on configure so uninstalling ccache does not break an existing build.
+if(MINGW AND NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER)
+    unset(CLIPVAULT_CCACHE CACHE)
+    find_program(CLIPVAULT_CCACHE ccache)
+    if(CLIPVAULT_CCACHE)
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${CLIPVAULT_CCACHE}")
+    endif()
+endif()
+
 # Output to bin/
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_DEBUG ${CMAKE_SOURCE_DIR}/bin)

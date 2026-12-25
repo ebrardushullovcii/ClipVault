@@ -74,14 +74,16 @@ static bool apply_clip_tag_and_metadata(
 
         if (!current_game.empty()) {
             std::string sanitized_game = GameDetector::sanitize_for_filename(current_game);
-            std::filesystem::path new_path = fspath.parent_path() /
-                (fspath.stem().wstring() + L"_" + paths::to_wide(sanitized_game) + fspath.extension().wstring());
+            if (!sanitized_game.empty()) {
+                std::filesystem::path new_path = fspath.parent_path() /
+                    (fspath.stem().wstring() + L"_" + paths::to_wide(sanitized_game) + fspath.extension().wstring());
 
-            // Antivirus can hold a new file for a moment. The name is cosmetic; the tag below is not.
-            std::error_code error;
-            std::filesystem::rename(fspath, new_path, error);
-            if (error) LOG_WARNING("[GAME_TAG] Could not rename the clip: " + error.message());
-            else final_path = new_path;
+                // Antivirus can hold a new file for a moment. The name is cosmetic; the tag below is not.
+                std::error_code error;
+                std::filesystem::rename(fspath, new_path, error);
+                if (error) LOG_WARNING("[GAME_TAG] Could not rename the clip: " + error.message());
+                else final_path = new_path;
+            }
         }
         out_final_path = paths::to_utf8(final_path.wstring());
 

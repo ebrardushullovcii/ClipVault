@@ -1401,7 +1401,7 @@ export const Editor: FC<EditorProps> = ({
     try {
       // Generate unique filename with timestamp
       const timestamp = new Date().toISOString().split(':').join('-').replace('.', '-').slice(0, -1)
-      const baseFilename = clip.filename.replace('.mp4', '')
+      const baseFilename = clip.filename.replace(/\.mp4$/i, '')
       const exportFilename = `${baseFilename}_export_${timestamp}.mp4`
 
       const t1 = editorTracks.find(t => t.index === 1)
@@ -1610,12 +1610,12 @@ export const Editor: FC<EditorProps> = ({
               className="rounded-md p-2 text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-text-muted"
               aria-label={
                 previousClip
-                  ? `Previous clip: ${previousClip.clip.filename.replace('.mp4', '')}`
+                  ? `Previous clip: ${previousClip.clip.filename.replace(/\.mp4$/i, '')}`
                   : 'Previous clip'
               }
               title={
                 previousClip
-                  ? `Previous clip: ${previousClip.clip.filename.replace('.mp4', '')}`
+                  ? `Previous clip: ${previousClip.clip.filename.replace(/\.mp4$/i, '')}`
                   : 'No previous clip in current filtered list'
               }
             >
@@ -1629,11 +1629,13 @@ export const Editor: FC<EditorProps> = ({
               disabled={!nextClip || isTrimming || isDeleting}
               className="rounded-md p-2 text-text-muted transition-colors hover:bg-background-tertiary hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-text-muted"
               aria-label={
-                nextClip ? `Next clip: ${nextClip.clip.filename.replace('.mp4', '')}` : 'Next clip'
+                nextClip
+                  ? `Next clip: ${nextClip.clip.filename.replace(/\.mp4$/i, '')}`
+                  : 'Next clip'
               }
               title={
                 nextClip
-                  ? `Next clip: ${nextClip.clip.filename.replace('.mp4', '')}`
+                  ? `Next clip: ${nextClip.clip.filename.replace(/\.mp4$/i, '')}`
                   : 'No next clip in current filtered list'
               }
             >
@@ -1642,7 +1644,7 @@ export const Editor: FC<EditorProps> = ({
           </div>
           <div className="min-w-0">
             <h2 className="truncate font-semibold text-text-primary" title={clip.filename}>
-              {clip.filename.replace('.mp4', '')}
+              {clip.filename.replace(/\.mp4$/i, '')}
             </h2>
             <p className="truncate text-xs text-text-muted">
               {hasResolvedDimensions

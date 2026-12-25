@@ -191,7 +191,7 @@ export const GameTagEditor: React.FC<GameTagEditorProps> = ({
         {/* Content */}
         <div className="p-4">
           {/* Clip info */}
-          <p className="mb-4 text-sm text-text-muted">{clip.filename.replace('.mp4', '')}</p>
+          <p className="mb-4 text-sm text-text-muted">{clip.filename.replace(/\.mp4$/i, '')}</p>
 
           {/* Current game display */}
           {selectedGame && (

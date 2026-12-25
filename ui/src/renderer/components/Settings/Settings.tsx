@@ -210,6 +210,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
   const [error, setError] = useState<string | null>(null)
   const [isSettingStartup, setIsSettingStartup] = useState(false)
   const [saveSuccess, setSaveSuccess] = useState(false)
+  const [cleanedExportsCount, setCleanedExportsCount] = useState(0)
   const [monitors, setMonitors] = useState<MonitorInfo[]>([])
   const [gpuVendors, setGpuVendors] = useState<GpuVendor[]>([])
   const [captureWindows, setCaptureWindows] = useState<CaptureWindowInfo[]>([])
@@ -376,6 +377,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
       onSettingsSaved?.(cloneSettings(settings))
       const restartSucceeded = result.restartRequired === false || result.restarted !== false
       setSaveSuccess(restartSucceeded)
+      setCleanedExportsCount(restartSucceeded ? (result.cleanedExports ?? 0) : 0)
 
       if (!restartSucceeded) {
         setError(
@@ -391,7 +393,10 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
         }, 3000)
       }
 
-      setTimeout(() => setSaveSuccess(false), 3000)
+      setTimeout(() => {
+        setSaveSuccess(false)
+        setCleanedExportsCount(0)
+      }, 3000)
     } catch (err) {
       setError('Failed to save settings')
       console.error('Error saving settings:', err)
@@ -453,6 +458,8 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
             target_size_mb: prev.export?.target_size_mb ?? 10,
             fps: prev.export?.fps ?? 'original',
             resolution: prev.export?.resolution ?? 'original',
+            auto_delete_enabled: prev.export?.auto_delete_enabled ?? false,
+            auto_delete_days: prev.export?.auto_delete_days ?? 7,
             [key]: value,
           },
         }
@@ -577,7 +584,9 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
               className="flex items-center gap-1.5 text-sm font-medium text-success"
             >
               <CheckCircle className="h-4 w-4" />
-              Settings saved
+              {cleanedExportsCount > 0
+                ? `Settings saved · Removed ${cleanedExportsCount} expired ${cleanedExportsCount === 1 ? 'export' : 'exports'}`
+                : 'Settings saved'}
             </span>
           )}
           {hasChanges && (
@@ -1508,6 +1517,89 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                     Lower resolution reduces GPU work and improves quality at a tight size limit.
                   </p>
                 </div>
+              </div>
+
+              <div className="border-t border-border pt-5">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label="Auto-delete exported clips"
+                  aria-checked={settings.export?.auto_delete_enabled === true}
+                  onClick={() =>
+                    updateExportSetting(
+                      'auto_delete_enabled',
+                      settings.export?.auto_delete_enabled !== true
+                    )
+                  }
+                  className="flex w-full items-center justify-between rounded-lg border border-border bg-background-tertiary px-4 py-3 text-left"
+                >
+                  <span>
+                    <span className="block text-sm font-medium text-text-primary">
+                      Auto-delete exported clips
+                    </span>
+                    <span className="mt-1 block text-xs text-text-muted">
+                      Automatically remove older shared exports from the exported-clips folder,
+                      including ones saved previously. Full recordings are never deleted.
+                    </span>
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className={`relative ml-4 inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                      settings.export?.auto_delete_enabled === true
+                        ? 'bg-accent-primary'
+                        : 'bg-accent-disabled'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                        settings.export?.auto_delete_enabled === true
+                          ? 'translate-x-[22px]'
+                          : 'translate-x-0.5'
+                      }`}
+                    />
+                  </span>
+                </button>
+
+                {settings.export?.auto_delete_enabled === true && (
+                  <div className="mt-3 rounded-lg border border-border bg-background-tertiary p-4">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <label
+                          htmlFor="export-auto-delete-days"
+                          className="block text-sm font-medium text-text-secondary"
+                        >
+                          Delete exported clips older than
+                        </label>
+                        <p className="mt-1 text-xs text-text-muted">
+                          Applies when you save settings, on startup, and while ClipVault is open.
+                        </p>
+                      </div>
+                      <select
+                        id="export-auto-delete-days"
+                        value={String(settings.export?.auto_delete_days ?? 7)}
+                        onChange={e =>
+                          updateExportSetting('auto_delete_days', Number(e.target.value))
+                        }
+                        className="rounded-lg border border-border bg-background-secondary px-3 py-2 text-sm text-text-primary focus:border-accent-primary focus:outline-none sm:w-44"
+                      >
+                        {![1, 3, 7, 14, 30, 60, 90].includes(
+                          settings.export?.auto_delete_days ?? 7
+                        ) && (
+                          <option value={String(settings.export?.auto_delete_days ?? 7)}>
+                            {settings.export?.auto_delete_days} days
+                          </option>
+                        )}
+                        <option value="1">1 day</option>
+                        <option value="3">3 days</option>
+                        <option value="7">7 days (Default)</option>
+                        <option value="14">14 days</option>
+                        <option value="30">30 days</option>
+                        <option value="60">60 days</option>
+                        <option value="90">90 days</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </section>

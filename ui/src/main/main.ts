@@ -32,7 +32,13 @@ import ffmpeg from 'fluent-ffmpeg'
 import { execFile, type ChildProcess } from 'child_process'
 import { constants as osConstants, cpus, setPriority } from 'os'
 import { promisify } from 'util'
-import { cleanupOrphanedCache } from './cleanup'
+import {
+  cleanupExpiredExports,
+  cleanupOrphanedCache,
+  EXPORT_AUTO_DELETE_DEFAULT_DAYS,
+  EXPORT_AUTO_DELETE_INTERVAL_MS,
+  normalizeExportAutoDeleteDays,
+} from './cleanup'
 import { parsePictureFile, pictureCutMs, pictureFile } from './clipCut'
 import {
   createExportRunner,
@@ -739,6 +745,8 @@ const defaultSettings = {
     target_size_mb: 10 as number | 'original',
     fps: 'original' as number | 'original',
     resolution: 'original',
+    auto_delete_enabled: false,
+    auto_delete_days: EXPORT_AUTO_DELETE_DEFAULT_DAYS,
   },
   ui: {
     show_notifications: true,
@@ -929,6 +937,9 @@ const normalizeSettings = (raw: unknown, fileExists: boolean) => {
   ) {
     merged.export.resolution = defaultSettings.export.resolution
   }
+
+  merged.export.auto_delete_enabled = merged.export.auto_delete_enabled === true
+  merged.export.auto_delete_days = normalizeExportAutoDeleteDays(merged.export.auto_delete_days)
 
   if (typeof merged.ui.library_hover_preview !== 'boolean') {
     merged.ui.library_hover_preview = true
@@ -1589,6 +1600,19 @@ ipcMain.handle('settings:save', async (_, settings: unknown) => {
     console.log('Settings saved to:', settingsPath)
     startClipsWatcher(normalized.output_path)
 
+    let cleanedExports = 0
+    if (normalized.export.auto_delete_enabled) {
+      try {
+        const cleanupResult = await runExportAutoDelete(normalized)
+        cleanedExports = cleanupResult.deletedCount
+        if (cleanupResult.errors.length > 0) {
+          console.warn('[Cleanup] Export auto-delete warnings:', cleanupResult.errors)
+        }
+      } catch (cleanupError) {
+        console.error('[Cleanup] Export auto-delete failed after saving settings:', cleanupError)
+      }
+    }
+
     // Editor, export and library preferences do not affect the rolling recorder.
     const backendSettings = (value: typeof normalized) => ({
       output_path: value.output_path,
@@ -1607,7 +1631,7 @@ ipcMain.handle('settings:save', async (_, settings: unknown) => {
       JSON.stringify(backendSettings(normalized))
     const restarted = restartRequired ? await restartRecorder(getBackendPaths().backendPath) : false
 
-    return { success: true, restarted, restartRequired }
+    return { success: true, restarted, restartRequired, cleanedExports }
   } catch (error) {
     console.error('Failed to save settings:', error)
     return { success: false, error: String(error) }
@@ -1795,14 +1819,15 @@ ipcMain.handle('clips:getList', async () => {
       files.filter(file => file.endsWith('.mp4')),
       64,
       async filename => {
+        const clipId = filename.slice(0, -4)
+        if (!isSafeClipId(clipId)) return null
         const filePath = join(clipsDir, filename)
-        const stats = await stat(filePath).catch((error: NodeJS.ErrnoException) => {
+        const stats = await lstat(filePath).catch((error: NodeJS.ErrnoException) => {
           // Deleted between listing the folder and reading it: leave out that one clip.
           if (error.code === 'ENOENT') return null
           throw error
         })
-        if (!stats) return null
-        const clipId = filename.replace('.mp4', '')
+        if (!stats || !stats.isFile()) return null
         const metadataPath = join(metadataDir, `${clipId}.json`)
 
         let metadata: Record<string, unknown> | null = null
@@ -1839,12 +1864,19 @@ ipcMain.handle('clips:getList', async () => {
       }
     )
 
-    for (const update of pendingMetadataUpdates) {
-      try {
-        await writeFile(update.metadataPath, JSON.stringify(update.metadata, null, 2), 'utf-8')
-        migratedGameTags += 1
-      } catch (error) {
-        console.error('Failed to write migrated metadata:', error)
+    if (pendingMetadataUpdates.length > 0) {
+      await ensureLibraryFolder(metadataDir)
+      for (const update of pendingMetadataUpdates) {
+        try {
+          const info = await existingFile(update.metadataPath)
+          if (info && (!info.isFile() || info.nlink > 1)) {
+            throw new Error('Invalid metadata target.')
+          }
+          await writeFile(update.metadataPath, JSON.stringify(update.metadata, null, 2), 'utf-8')
+          migratedGameTags += 1
+        } catch (error) {
+          console.error('Failed to write migrated metadata:', error)
+        }
       }
     }
 
@@ -1874,7 +1906,7 @@ ipcMain.handle('clips:getPaths', async () => {
 ipcMain.handle('clips:get', async (_, clipId: string) => {
   const path = ensureSafeClipVideoPath(clipId)
   try {
-    const stats = await stat(path)
+    const stats = await recordingStats(path)
     let metadata: Record<string, unknown> | null = null
     try {
       metadata = JSON.parse(await readFile(ensureSafeClipMetadataPath(clipId), 'utf-8'))
@@ -1898,16 +1930,58 @@ ipcMain.handle('clips:get', async (_, clipId: string) => {
 })
 
 const deletingClips = new Set<string>()
+const trimmingClips = new Set<string>()
+const activeExportPaths = new Set<string>()
 const pendingMetadataSaves = new Map<string, Promise<boolean>>()
+let exportCleanupInFlight: Promise<{
+  deletedCount: number
+  freedBytes: number
+  errors: string[]
+}> | null = null
+let exportCleanupTimer: ReturnType<typeof setInterval> | null = null
+
+async function runExportAutoDelete(settingsOverride?: {
+  output_path: string
+  export: { auto_delete_enabled: boolean; auto_delete_days: number }
+}) {
+  const run = async () => {
+    if (isQuitting) return { deletedCount: 0, freedBytes: 0, errors: [] }
+    const currentSettings = settingsOverride ?? (await readNormalizedSettings())
+    if (!currentSettings.export.auto_delete_enabled) {
+      return { deletedCount: 0, freedBytes: 0, errors: [] }
+    }
+    const protectedPaths = [
+      ...activeExportPaths,
+      ...(exportPreview?.filePath ? [exportPreview.filePath] : []),
+    ]
+    return await cleanupExpiredExports(
+      currentSettings.output_path,
+      currentSettings.export.auto_delete_days,
+      {
+        protectedPaths,
+        isQuitting: () => isQuitting,
+      }
+    )
+  }
+  const next = (exportCleanupInFlight ?? Promise.resolve()).catch(() => {}).then(run)
+  exportCleanupInFlight = next
+  try {
+    return await next
+  } finally {
+    if (exportCleanupInFlight === next) exportCleanupInFlight = null
+  }
+}
 
 async function saveClipMetadata(clipId: string, metadata: unknown): Promise<boolean> {
   try {
     console.log('[METADATA] Saving metadata for clip:', clipId)
     const metadataDir = join(getClipsPath(), 'clips-metadata')
-    if (!existsSync(metadataDir)) {
-      await mkdir(metadataDir, { recursive: true })
-    }
+    await ensureLibraryFolder(metadataDir)
     const metadataPath = ensureSafeClipMetadataPath(clipId)
+    const targetInfo = await existingFile(metadataPath)
+    if (targetInfo && (!targetInfo.isFile() || targetInfo.nlink > 1)) {
+      throw new Error('Invalid metadata target.')
+    }
     const gameAliasMap = await ensureGameAliasMapLoaded()
 
     let metadataToSave: unknown = metadata
@@ -1919,7 +1993,9 @@ async function saveClipMetadata(clipId: string, metadata: unknown): Promise<bool
       metadataToSave = normalized.metadata
     }
 
-    if (!existsSync(ensureSafeClipVideoPath(clipId))) return false
+    const videoInfo = await existingFile(ensureSafeClipVideoPath(clipId))
+    if (!videoInfo) return false
+    if (!videoInfo.isFile()) throw new Error('Expected a regular recording file.')
     await writeFile(metadataPath, JSON.stringify(metadataToSave, null, 2), 'utf-8')
     console.log('[METADATA] Saved to:', metadataPath)
     return true
@@ -1931,7 +2007,7 @@ async function saveClipMetadata(clipId: string, metadata: unknown): Promise<bool
 
 // Serialize autosaves and let deletion wait for any writes already in progress.
 ipcMain.handle('clips:saveMetadata', (_, clipId: string, metadata: unknown) => {
-  if (deletingClips.has(clipId)) return false
+  if (deletingClips.has(clipId) || trimmingClips.has(clipId)) return false
   const job = (pendingMetadataSaves.get(clipId) ?? Promise.resolve())
     .catch(() => {})
     .then(() => saveClipMetadata(clipId, metadata))
@@ -1945,6 +2021,13 @@ ipcMain.handle('clips:saveMetadata', (_, clipId: string, metadata: unknown) => {
 // Delete clip after readers have released the file.
 ipcMain.handle('clips:delete', async (_, clipId: string) => {
   const videoPath = ensureSafeClipVideoPath(clipId)
+  if (deletingClips.has(clipId) || trimmingClips.has(clipId)) {
+    throw new Error('Clip is currently being modified or deleted.')
+  }
+  const existingVideo = await existingFile(videoPath)
+  if (existingVideo && !existingVideo.isFile()) {
+    throw new Error('Expected a regular recording file.')
+  }
   deletingClips.add(clipId)
   try {
     audioExtractionControllers.get(clipId)?.abort()
@@ -2085,12 +2168,26 @@ function generateClipThumbnail(
 ): Promise<string> {
   const thumbnailPath = ensureSafeClipThumbnailPath(clipId, cutMs)
   const expectedVideoPath = ensureSafeClipVideoPath(clipId)
-  if (resolve(videoPath).toLowerCase() !== resolve(expectedVideoPath).toLowerCase()) {
+  let validatedVideoPath: string
+  try {
+    validatedVideoPath = recordingPath(getClipsPath(), videoPath)
+  } catch (error) {
+    return Promise.reject(error)
+  }
+  if (validatedVideoPath.toLowerCase() !== resolve(expectedVideoPath).toLowerCase()) {
     return Promise.reject(new Error('Thumbnail path does not match the clip.'))
   }
   const make = async () => {
     if (deletingClips.has(clipId)) throw new Error('Clip is being deleted.')
-    if (!existsSync(expectedVideoPath)) throw new Error('Clip no longer exists.')
+    if (trimmingClips.has(clipId)) throw new Error('Clip is being trimmed.')
+    try {
+      await recordingStats(expectedVideoPath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new Error('Clip no longer exists.')
+      }
+      throw error
+    }
     const url = 'clipvault://thumb/' + encodeURIComponent(basename(thumbnailPath))
     if (!forceRefresh && existsSync(thumbnailPath)) return url
     await mkdir(thumbnailsPath, { recursive: true })
@@ -2748,7 +2845,18 @@ async function extractAudioTracks(
 ipcMain.handle(
   'audio:extractTracks',
   (_, clipId: string, videoPath: string, options?: ExtractAudioTracksOptions) => {
-    if (deletingClips.has(clipId)) return { error: 'Clip is being deleted.' }
+    if (deletingClips.has(clipId) || trimmingClips.has(clipId)) {
+      return { error: 'Clip is being modified or deleted.' }
+    }
+    try {
+      const expectedVideoPath = ensureSafeClipVideoPath(clipId)
+      const safeVideoPath = recordingPath(getClipsPath(), videoPath)
+      if (safeVideoPath.toLowerCase() !== resolve(expectedVideoPath).toLowerCase()) {
+        return { error: 'Audio extraction rejected because the clip ID does not match the file.' }
+      }
+    } catch (error) {
+      return { error: error instanceof Error ? error.message : String(error) }
+    }
     const hasSpecificIndices =
       Array.isArray(options?.trackIndices) && options.trackIndices.length > 0
     const existing = activeAudioExtractions.get(clipId)
@@ -2829,289 +2937,296 @@ ipcMain.handle(
       const clipPath = recordingPath(root, source)
       const exportedClipsPath = join(root, 'exported-clips')
       const outputPath = mp4Path(exportedClipsPath, exportFilename)
+      const outputKey = resolve(outputPath).toLowerCase()
       const sourceStats = await recordingStats(clipPath)
       await ensureLibraryFolder(exportedClipsPath)
-      if (await existingFile(outputPath)) throw new Error('Export already exists.')
-
-      // Use the validated file stamp. A cache miss reads the MP4 index or falls back to ffprobe.
-      const video = await videoMetadataCache
-        .get(clipPath, async () => sourceStats)
-        .catch(() => null)
-      const probedStreamCount = video?.audioCodecs.length ?? 6
-      const requestedShape: ExportShape = {
-        height: Number(exportResolution?.split('x')[1]) || video?.height || 1080,
-        fps: exportFps ?? (Math.round(video?.fps ?? 60) || 60),
+      if (activeExportPaths.has(outputKey) || (await existingFile(outputPath))) {
+        throw new Error('Export already exists.')
       }
-
-      const requestedAudioTracks: Array<{ streamIndex: number; volume: number }> =
-        Array.isArray(audioTracks) && audioTracks.length > 0
-          ? audioTracks
-              .filter(
-                t =>
-                  t.enabled &&
-                  Number.isInteger(t.index) &&
-                  t.index >= 1 &&
-                  t.index <= probedStreamCount
-              )
-              .map(t => ({
-                streamIndex: t.index - 1,
-                volume: Number.isFinite(t.volume) ? Math.max(0, Math.min(2, t.volume)) : 1.0,
-              }))
-              .filter(t => t.volume > 0)
-          : [
-              ...(audioTrack1 && probedStreamCount >= 1 && vol1 > 0
-                ? [{ streamIndex: 0, volume: Math.max(0, Math.min(2, vol1)) }]
-                : []),
-              ...(audioTrack2 && probedStreamCount >= 2 && vol2 > 0
-                ? [{ streamIndex: 1, volume: Math.max(0, Math.min(2, vol2)) }]
-                : []),
-            ]
-
-      const hasAudio = requestedAudioTracks.length > 0
-      const targetSizeBytes =
-        typeof targetSizeMB === 'number' && targetSizeMB > 0
-          ? Math.floor(targetSizeMB * 1024 * 1024)
-          : null
-      const useTargetSize = targetSizeBytes !== null
-
-      // AV1 is offered for compressed sharing exports. Original mode remains a
-      // stream copy so users never pay for an unexpected transcode.
-      const outputVideoCodec: 'h264' | 'av1' =
-        useTargetSize && exportCodec === 'av1' ? 'av1' : 'h264'
-      const needsReencode = useTargetSize || !!exportFps || !!exportResolution
-      const settings = await readNormalizedSettings()
-      // null copies the recorded video without encoding it again
-      const encoders: Array<ExportEncoder | null> = needsReencode
-        ? exportEncoderChain(outputVideoCodec, await getGpuVendors(), settings.video.encoder)
-        : [null]
-
-      const removePartialOutput = async () => {
-        if (existsSync(outputPath)) {
-          await fsUnlinkAsync(outputPath)
+      activeExportPaths.add(outputKey)
+      try {
+        // Use the validated file stamp. A cache miss reads the MP4 index or falls back to ffprobe.
+        const video = await videoMetadataCache
+          .get(clipPath, async () => sourceStats)
+          .catch(() => null)
+        const probedStreamCount = video?.audioCodecs.length ?? 6
+        const requestedShape: ExportShape = {
+          height: Number(exportResolution?.split('x')[1]) || video?.height || 1080,
+          fps: exportFps ?? (Math.round(video?.fps ?? 60) || 60),
         }
-      }
 
-      const threads = exportThreads(cpus().length)
-      type ExportPass = {
-        encoder: ExportEncoder | null
-        bitrates: BitratePlan | null
-        shape: ExportShape
-        sample?: { start: number; length: number }
-      }
-      const runFfmpeg = ({ encoder, bitrates, shape, sample }: ExportPass, gpuDecode: boolean) =>
-        new Promise<void>((resolve, reject) => {
-          const command = ffmpeg(clipPath)
-            .seekInput(sample?.start ?? trimStart)
-            .inputOptions([
-              ...(gpuDecode ? ['-hwaccel', 'd3d11va'] : []),
-              '-threads',
-              String(threads),
-            ])
-            .duration(sample?.length ?? duration)
+        const requestedAudioTracks: Array<{ streamIndex: number; volume: number }> =
+          Array.isArray(audioTracks) && audioTracks.length > 0
+            ? audioTracks
+                .filter(
+                  t =>
+                    t.enabled &&
+                    Number.isInteger(t.index) &&
+                    t.index >= 1 &&
+                    t.index <= probedStreamCount
+                )
+                .map(t => ({
+                  streamIndex: t.index - 1,
+                  volume: Number.isFinite(t.volume) ? Math.max(0, Math.min(2, t.volume)) : 1.0,
+                }))
+                .filter(t => t.volume > 0)
+            : [
+                ...(audioTrack1 && probedStreamCount >= 1 && vol1 > 0
+                  ? [{ streamIndex: 0, volume: Math.max(0, Math.min(2, vol1)) }]
+                  : []),
+                ...(audioTrack2 && probedStreamCount >= 2 && vol2 > 0
+                  ? [{ streamIndex: 1, volume: Math.max(0, Math.min(2, vol2)) }]
+                  : []),
+              ]
 
-          const videoFilters = exportVideoFilters(
-            requestedShape,
-            shape,
-            exportResolution,
-            exportFps
-          )
-          const hasVideoFilters = videoFilters.length > 0
-          const needsMultiAudioMix = requestedAudioTracks.length >= 2
+        const hasAudio = requestedAudioTracks.length > 0
+        const targetSizeBytes =
+          typeof targetSizeMB === 'number' && targetSizeMB > 0
+            ? Math.floor(targetSizeMB * 1024 * 1024)
+            : null
+        const useTargetSize = targetSizeBytes !== null
 
-          // Configure video encoding
-          if (encoder) {
-            command.videoCodec(encoder.name)
-            command.outputOptions(
-              exportEncoderOptions(encoder, bitrates?.videoKbps ?? null, threads)
-            )
-          } else {
-            command.videoCodec('copy')
+        // AV1 is offered for compressed sharing exports. Original mode remains a
+        // stream copy so users never pay for an unexpected transcode.
+        const outputVideoCodec: 'h264' | 'av1' =
+          useTargetSize && exportCodec === 'av1' ? 'av1' : 'h264'
+        const needsReencode = useTargetSize || !!exportFps || !!exportResolution
+        const settings = await readNormalizedSettings()
+        // null copies the recorded video without encoding it again
+        const encoders: Array<ExportEncoder | null> = needsReencode
+          ? exportEncoderChain(outputVideoCodec, await getGpuVendors(), settings.video.encoder)
+          : [null]
+
+        const removePartialOutput = async () => {
+          if (existsSync(outputPath)) {
+            await fsUnlinkAsync(outputPath)
           }
+        }
 
-          // Map audio tracks — use filter_complex when mixing 2..6 tracks,
-          // and merge video filters into it to avoid -vf + -filter_complex conflict.
-          // Gentle alimiter prevents digital clipping when summing multiple tracks.
-          if (needsMultiAudioMix) {
-            const videoChain = hasVideoFilters ? `[0:v:0]${videoFilters.join(',')}[vout];` : ''
-            const videoMap = hasVideoFilters ? '[vout]' : '0:v:0'
-            const trackChains = requestedAudioTracks.map(
-              (t, idx) => `[0:a:${t.streamIndex}]volume=${t.volume}[a${idx}]`
+        const threads = exportThreads(cpus().length)
+        type ExportPass = {
+          encoder: ExportEncoder | null
+          bitrates: BitratePlan | null
+          shape: ExportShape
+          sample?: { start: number; length: number }
+        }
+        const runFfmpeg = ({ encoder, bitrates, shape, sample }: ExportPass, gpuDecode: boolean) =>
+          new Promise<void>((resolve, reject) => {
+            const command = ffmpeg(clipPath)
+              .seekInput(sample?.start ?? trimStart)
+              .inputOptions([
+                ...(gpuDecode ? ['-hwaccel', 'd3d11va'] : []),
+                '-threads',
+                String(threads),
+              ])
+              .duration(sample?.length ?? duration)
+
+            const videoFilters = exportVideoFilters(
+              requestedShape,
+              shape,
+              exportResolution,
+              exportFps
             )
-            const mixInputs = requestedAudioTracks.map((_, idx) => `[a${idx}]`).join('')
-            const audioChain = `${trackChains.join(';')};${mixInputs}amix=inputs=${requestedAudioTracks.length}:duration=longest:normalize=0,alimiter=limit=0.95:attack=5:release=50[aout]`
-            command.outputOptions([
-              '-filter_complex',
-              `${videoChain}${audioChain}`,
-              '-map',
-              videoMap,
-              '-map',
-              '[aout]',
-              '-c:a',
-              'aac',
-              '-b:a',
-              `${bitrates?.audioKbps || 128}k`,
-              '-ac',
-              '2',
-            ])
-          } else {
-            // Apply video filters via -vf (no conflict with -filter_complex)
-            if (hasVideoFilters && needsReencode) {
-              command.outputOptions(['-vf', videoFilters.join(',')])
-            }
+            const hasVideoFilters = videoFilters.length > 0
+            const needsMultiAudioMix = requestedAudioTracks.length >= 2
 
-            if (requestedAudioTracks.length === 1) {
-              const single = requestedAudioTracks[0]
-              const needsVolumeFilter = Math.abs(single.volume - 1.0) > 0.001
-              if (needsVolumeFilter) {
-                command.outputOptions([
-                  '-map 0:v:0',
-                  `-map 0:a:${single.streamIndex}`,
-                  '-filter:a:0',
-                  `volume=${single.volume}`,
-                ])
-              } else {
-                command.outputOptions(['-map 0:v:0', `-map 0:a:${single.streamIndex}`])
-              }
-              if (useTargetSize || needsVolumeFilter) {
-                command.outputOptions([
-                  '-c:a',
-                  'aac',
-                  '-b:a',
-                  `${bitrates?.audioKbps || 128}k`,
-                  '-ac',
-                  '2',
-                ])
-              } else {
-                command.outputOptions(['-c:a', 'copy'])
-              }
+            // Configure video encoding
+            if (encoder) {
+              command.videoCodec(encoder.name)
+              command.outputOptions(
+                exportEncoderOptions(encoder, bitrates?.videoKbps ?? null, threads)
+              )
             } else {
-              command.noAudio()
+              command.videoCodec('copy')
             }
-          }
 
-          // Put MP4 metadata at the beginning so Discord and local previews can
-          // start playback before reading the whole file.
-          command.outputOptions(['-movflags', '+faststart'])
-
-          // A fluent-ffmpeg 'progress' listener silently starts another ffprobe per pass.
-          // FFmpeg can report the output clock directly, including for trimmed stream copies.
-          if (!sample) {
-            command.outputOptions(['-progress', 'pipe:2', '-nostats'])
-            command.on('stderr', line => {
-              if (line.startsWith('out_time=')) {
-                sendToMain('export:progress', {
-                  exportFilename,
-                  percent: exportPercent(line.slice('out_time='.length), duration),
-                })
+            // Map audio tracks — use filter_complex when mixing 2..6 tracks,
+            // and merge video filters into it to avoid -vf + -filter_complex conflict.
+            // Gentle alimiter prevents digital clipping when summing multiple tracks.
+            if (needsMultiAudioMix) {
+              const videoChain = hasVideoFilters ? `[0:v:0]${videoFilters.join(',')}[vout];` : ''
+              const videoMap = hasVideoFilters ? '[vout]' : '0:v:0'
+              const trackChains = requestedAudioTracks.map(
+                (t, idx) => `[0:a:${t.streamIndex}]volume=${t.volume}[a${idx}]`
+              )
+              const mixInputs = requestedAudioTracks.map((_, idx) => `[a${idx}]`).join('')
+              const audioChain = `${trackChains.join(';')};${mixInputs}amix=inputs=${requestedAudioTracks.length}:duration=longest:normalize=0,alimiter=limit=0.95:attack=5:release=50[aout]`
+              command.outputOptions([
+                '-filter_complex',
+                `${videoChain}${audioChain}`,
+                '-map',
+                videoMap,
+                '-map',
+                '[aout]',
+                '-c:a',
+                'aac',
+                '-b:a',
+                `${bitrates?.audioKbps || 128}k`,
+                '-ac',
+                '2',
+              ])
+            } else {
+              // Apply video filters via -vf (no conflict with -filter_complex)
+              if (hasVideoFilters && needsReencode) {
+                command.outputOptions(['-vf', videoFilters.join(',')])
               }
-            })
-          }
 
-          command
-            .on('start', () => {
-              runBelowOthers(command)
-            })
-            .on('end', () => {
-              resolve()
-            })
-            .on('error', err => {
-              console.error('Export error:', err)
-              reject(err)
-            })
-            .save(outputPath)
+              if (requestedAudioTracks.length === 1) {
+                const single = requestedAudioTracks[0]
+                const needsVolumeFilter = Math.abs(single.volume - 1.0) > 0.001
+                if (needsVolumeFilter) {
+                  command.outputOptions([
+                    '-map 0:v:0',
+                    `-map 0:a:${single.streamIndex}`,
+                    '-filter:a:0',
+                    `volume=${single.volume}`,
+                  ])
+                } else {
+                  command.outputOptions(['-map 0:v:0', `-map 0:a:${single.streamIndex}`])
+                }
+                if (useTargetSize || needsVolumeFilter) {
+                  command.outputOptions([
+                    '-c:a',
+                    'aac',
+                    '-b:a',
+                    `${bitrates?.audioKbps || 128}k`,
+                    '-ac',
+                    '2',
+                  ])
+                } else {
+                  command.outputOptions(['-c:a', 'copy'])
+                }
+              } else {
+                command.noAudio()
+              }
+            }
+
+            // Put MP4 metadata at the beginning so Discord and local previews can
+            // start playback before reading the whole file.
+            command.outputOptions(['-movflags', '+faststart'])
+
+            // A fluent-ffmpeg 'progress' listener silently starts another ffprobe per pass.
+            // FFmpeg can report the output clock directly, including for trimmed stream copies.
+            if (!sample) {
+              command.outputOptions(['-progress', 'pipe:2', '-nostats'])
+              command.on('stderr', line => {
+                if (line.startsWith('out_time=')) {
+                  sendToMain('export:progress', {
+                    exportFilename,
+                    percent: exportPercent(line.slice('out_time='.length), duration),
+                  })
+                }
+              })
+            }
+
+            command
+              .on('start', () => {
+                runBelowOthers(command)
+              })
+              .on('end', () => {
+                resolve()
+              })
+              .on('error', err => {
+                console.error('Export error:', err)
+                reject(err)
+              })
+              .save(outputPath)
+          })
+
+        // Neither another decoder nor another encoder helps a full disk
+        const isDiskFull = (error: unknown) => /no space left/i.test(String(error))
+
+        const runExport = createExportRunner(runFfmpeg, async error => {
+          if (isDiskFull(error)) throw error
+          console.warn('Export with GPU decoding failed; decoding on the CPU:', error)
+          await removePartialOutput()
         })
 
-      // Neither another decoder nor another encoder helps a full disk
-      const isDiskFull = (error: unknown) => /no space left/i.test(String(error))
+        const encodedKbps = async (seconds: number, plan: BitratePlan) =>
+          ((await stat(outputPath)).size * 8) / seconds / 1000 - plan.audioKbps
 
-      const runExport = createExportRunner(runFfmpeg, async error => {
-        if (isDiskFull(error)) throw error
-        console.warn('Export with GPU decoding failed; decoding on the CPU:', error)
-        await removePartialOutput()
-      })
-
-      const encodedKbps = async (seconds: number, plan: BitratePlan) =>
-        ((await stat(outputPath)).size * 8) / seconds / 1000 - plan.audioKbps
-
-      // Whether this encoder can compress the clip as hard as planned, judged from three short
-      // pieces of it, so a long export does not have to finish before finding out.
-      const reachesBitrate = async (
-        encoder: ExportEncoder,
-        plan: BitratePlan,
-        shape: ExportShape
-      ): Promise<boolean> => {
-        const length = 4
-        let kbps = 0
-        for (const position of [1 / 6, 1 / 2, 5 / 6]) {
-          const start = trimStart + duration * position - length / 2
-          await runExport({ encoder, bitrates: plan, shape, sample: { start, length } })
-          kbps += (await encodedKbps(length, plan)) / 3
+        // Whether this encoder can compress the clip as hard as planned, judged from three short
+        // pieces of it, so a long export does not have to finish before finding out.
+        const reachesBitrate = async (
+          encoder: ExportEncoder,
+          plan: BitratePlan,
+          shape: ExportShape
+        ): Promise<boolean> => {
+          const length = 4
+          let kbps = 0
+          for (const position of [1 / 6, 1 / 2, 5 / 6]) {
+            const start = trimStart + duration * position - length / 2
+            await runExport({ encoder, bitrates: plan, shape, sample: { start, length } })
+            kbps += (await encodedKbps(length, plan)) / 3
+          }
+          return !isAtFloor(plan.videoKbps, kbps)
         }
-        return !isAtFloor(plan.videoKbps, kbps)
+
+        // Exports with one encoder and returns the picture size used. For a size limit it corrects
+        // the bitrate when the file is slightly over, and steps the picture down only when the
+        // encoder cannot compress the current one hard enough.
+        const exportWith = async (encoder: ExportEncoder | null): Promise<ExportShape> => {
+          if (!encoder || targetSizeBytes === null) {
+            await runExport({ encoder, bitrates: null, shape: requestedShape })
+            return requestedShape
+          }
+
+          for (
+            let shape: ExportShape | null = requestedShape;
+            shape !== null;
+            shape = stepDown(shape)
+          ) {
+            const plan = planBitrate(targetSizeBytes, duration, shape.fps, hasAudio)
+            if (!plan) continue
+            // Software encoders are slow and follow the bitrate closely, so only hardware is sampled
+            if (encoder.vendor !== 'cpu' && duration > 40) {
+              if (!(await reachesBitrate(encoder, plan, shape))) continue
+            }
+
+            for (let attempt = 1; attempt <= 3; attempt += 1) {
+              await runExport({ encoder, bitrates: plan, shape })
+              const { size } = await stat(outputPath)
+              console.log(
+                `${encoder.name} ${shape.height}p${shape.fps} at ${plan.videoKbps}kbps: ${size} of ${targetSizeBytes} bytes`
+              )
+              if (size <= targetSizeBytes) return shape
+              if (isAtFloor(plan.videoKbps, await encodedKbps(duration, plan))) break
+              plan.videoKbps = Math.floor(plan.videoKbps * ((targetSizeBytes * 0.97) / size))
+            }
+          }
+
+          const limit = longestDuration(targetSizeBytes, hasAudio)
+          throw new Error(
+            duration > limit
+              ? `This clip is too long for ${targetSizeMB} MB. Trim it to under ${limit < 60 ? `${limit} seconds` : `${Math.floor(limit / 60)} min ${limit % 60} s`} or choose a larger size.`
+              : `This clip has too much detail for ${targetSizeMB} MB. Trim it or choose a larger size.`
+          )
+        }
+
+        for (const [index, encoder] of encoders.entries()) {
+          try {
+            const shape = await exportWith(encoder)
+            console.log(`Export complete using ${encoder?.name ?? 'stream copy'}`)
+            const notices = []
+            if (useTargetSize && encoder && encoder.codec !== exportCodec) {
+              notices.push('Saved as H.264 because this PC could not encode AV1.')
+            }
+            if (shape !== requestedShape) {
+              notices.push(
+                `Saved at ${shape.height}p ${shape.fps} fps to fit ${targetSizeMB} MB. Trim the clip or choose a larger size to keep it sharper.`
+              )
+            }
+            return { success: true, filePath: outputPath, notice: notices.join(' ') || undefined }
+          } catch (error) {
+            await removePartialOutput()
+            if (index === encoders.length - 1 || isDiskFull(error)) throw error
+            console.warn(`${encoder?.name} export failed; trying the next encoder:`, error)
+          }
+        }
+        throw new Error('No export encoder is available')
+      } finally {
+        activeExportPaths.delete(outputKey)
       }
-
-      // Exports with one encoder and returns the picture size used. For a size limit it corrects
-      // the bitrate when the file is slightly over, and steps the picture down only when the
-      // encoder cannot compress the current one hard enough.
-      const exportWith = async (encoder: ExportEncoder | null): Promise<ExportShape> => {
-        if (!encoder || targetSizeBytes === null) {
-          await runExport({ encoder, bitrates: null, shape: requestedShape })
-          return requestedShape
-        }
-
-        for (
-          let shape: ExportShape | null = requestedShape;
-          shape !== null;
-          shape = stepDown(shape)
-        ) {
-          const plan = planBitrate(targetSizeBytes, duration, shape.fps, hasAudio)
-          if (!plan) continue
-          // Software encoders are slow and follow the bitrate closely, so only hardware is sampled
-          if (encoder.vendor !== 'cpu' && duration > 40) {
-            if (!(await reachesBitrate(encoder, plan, shape))) continue
-          }
-
-          for (let attempt = 1; attempt <= 3; attempt += 1) {
-            await runExport({ encoder, bitrates: plan, shape })
-            const { size } = await stat(outputPath)
-            console.log(
-              `${encoder.name} ${shape.height}p${shape.fps} at ${plan.videoKbps}kbps: ${size} of ${targetSizeBytes} bytes`
-            )
-            if (size <= targetSizeBytes) return shape
-            if (isAtFloor(plan.videoKbps, await encodedKbps(duration, plan))) break
-            plan.videoKbps = Math.floor(plan.videoKbps * ((targetSizeBytes * 0.97) / size))
-          }
-        }
-
-        const limit = longestDuration(targetSizeBytes, hasAudio)
-        throw new Error(
-          duration > limit
-            ? `This clip is too long for ${targetSizeMB} MB. Trim it to under ${limit < 60 ? `${limit} seconds` : `${Math.floor(limit / 60)} min ${limit % 60} s`} or choose a larger size.`
-            : `This clip has too much detail for ${targetSizeMB} MB. Trim it or choose a larger size.`
-        )
-      }
-
-      for (const [index, encoder] of encoders.entries()) {
-        try {
-          const shape = await exportWith(encoder)
-          console.log(`Export complete using ${encoder?.name ?? 'stream copy'}`)
-          const notices = []
-          if (useTargetSize && encoder && encoder.codec !== exportCodec) {
-            notices.push('Saved as H.264 because this PC could not encode AV1.')
-          }
-          if (shape !== requestedShape) {
-            notices.push(
-              `Saved at ${shape.height}p ${shape.fps} fps to fit ${targetSizeMB} MB. Trim the clip or choose a larger size to keep it sharper.`
-            )
-          }
-          return { success: true, filePath: outputPath, notice: notices.join(' ') || undefined }
-        } catch (error) {
-          await removePartialOutput()
-          if (index === encoders.length - 1 || isDiskFull(error)) throw error
-          console.warn(`${encoder?.name} export failed; trying the next encoder:`, error)
-        }
-      }
-      throw new Error('No export encoder is available')
     } catch (error) {
       console.error('Failed to export clip:', error)
       return { success: false, error: error instanceof Error ? error.message : String(error) }
@@ -3126,35 +3241,48 @@ ipcMain.handle(
     const { clipId, clipPath, trimStart, trimEnd } = params
     const duration = trimEnd - trimStart
 
-    // Validate clipPath is inside the clips directory (path traversal guard)
-    const resolvedClipsDir = resolve(getClipsPath())
-    const resolvedClipPath = resolve(clipPath)
-    const rel = relative(resolvedClipsDir, resolvedClipPath)
-    if (rel.startsWith('..') || isAbsolute(rel)) {
-      throw new Error(`Invalid clip path: ${clipPath} is outside clips directory`)
+    if (!isSafeClipId(clipId)) {
+      throw new Error(`Invalid clip ID: ${clipId}`)
     }
-
-    if (!existsSync(clipPath)) {
-      throw new Error(`Clip file not found: ${clipPath}`)
-    }
-    if (trimStart < 0 || duration <= 0) {
+    if (
+      !Number.isFinite(trimStart) ||
+      !Number.isFinite(trimEnd) ||
+      trimStart < 0 ||
+      duration <= 0
+    ) {
       throw new Error(`Invalid trim range: ${trimStart} - ${trimEnd}`)
     }
 
-    const tempPath = clipPath.replace(/\.mp4$/i, '.trimming.mp4')
+    const root = getClipsPath()
+    const expectedClipPath = ensureSafeClipVideoPath(clipId)
+    const safeClipPath = recordingPath(root, clipPath)
+    if (safeClipPath.toLowerCase() !== resolve(expectedClipPath).toLowerCase()) {
+      throw new Error('Clip path does not match the requested clip ID.')
+    }
+    await recordingStats(safeClipPath)
 
-    audioExtractionControllers.get(clipId)?.abort()
-    await Promise.allSettled([activeAudioExtractions.get(clipId), pendingMetadataSaves.get(clipId)])
-
-    // Remove stale temp file from a previous failed trim
-    if (existsSync(tempPath)) {
-      await fsUnlinkAsync(tempPath)
+    if (deletingClips.has(clipId) || trimmingClips.has(clipId)) {
+      throw new Error('Clip is currently being modified or deleted.')
     }
 
+    const runToken = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`
+    const tempPath = `${safeClipPath.slice(0, -4)}.trimming.${runToken}.mp4`
+    const backupPath = `${safeClipPath}.${runToken}.bak`
+    let backupCreated = false
+    let swapped = false
+
+    trimmingClips.add(clipId)
     try {
-      // Step 1: FFmpeg stream copy to temp file
-      await new Promise<void>((resolve, reject) => {
-        ffmpeg(clipPath)
+      audioExtractionControllers.get(clipId)?.abort()
+      await Promise.allSettled([
+        thumbnailQueue.runningFor(clipId),
+        activeAudioExtractions.get(clipId),
+        pendingMetadataSaves.get(clipId),
+      ])
+
+      // Step 1: FFmpeg stream copy to unique temp file
+      await new Promise<void>((res, rej) => {
+        ffmpeg(safeClipPath)
           .seekInput(trimStart)
           .duration(duration)
           .outputOptions(['-map 0', '-c copy', '-avoid_negative_ts make_zero'])
@@ -3163,99 +3291,123 @@ ipcMain.handle(
               sendToMain('trim:progress', { percent: progress.percent })
             }
           })
-          .on('end', () => resolve())
+          .on('end', () => res())
           .on('error', err => {
             console.error('Trim error:', err)
-            reject(err)
+            rej(err)
           })
           .save(tempPath)
       })
 
       // Step 2: Verify temp file exists and has content
-      const tempStat = await stat(tempPath)
+      const tempStat = await recordingStats(tempPath)
       if (tempStat.size === 0) {
         throw new Error('Trimmed file is empty')
       }
 
-      // Step 3: Atomic swap via backup - rename original to .bak, rename temp to original
+      // Ensure no thumbnail job holds the file open right before swapping.
+      await Promise.allSettled([thumbnailQueue.runningFor(clipId)])
+
+      // Step 3: Atomic swap via unique backup - rename original to .bak, rename temp to original
       // Suppress the clips watcher during rename to avoid spurious clips:removed/clips:new
-      const backupPath = clipPath + '.bak'
-      // Guard against stale backup from a previous failed trim
-      if (existsSync(backupPath)) {
-        await fsUnlinkAsync(backupPath)
-      }
       suppressFileWatcher = true
       try {
-        await rename(clipPath, backupPath)
+        await rename(safeClipPath, backupPath)
+        backupCreated = true
         try {
-          await rename(tempPath, clipPath)
+          await rename(tempPath, safeClipPath)
+          swapped = true
         } catch (renameErr) {
           // Restore backup if rename failed
-          await rename(backupPath, clipPath)
+          await rename(backupPath, safeClipPath)
+          backupCreated = false
           throw renameErr
         }
       } finally {
         suppressFileWatcher = false
       }
 
-      // Post-swap: ffprobe, metadata update, and cache cleanup are non-fatal.
-      // The trim file swap already succeeded, so errors here become warnings.
+      // Post-swap: ffprobe, metadata reset, and cache cleanup are non-fatal and isolated.
+      // A failed ffprobe must never prevent resetting stale trim markers on disk.
       let newDuration = duration
-      let warning: string | undefined
+      const warnings: string[] = []
 
+      // Step 4: ffprobe for actual new duration
       try {
-        // Step 4: ffprobe for actual new duration
         newDuration = await new Promise<number>((res, rej) => {
-          ffmpeg.ffprobe(clipPath, (err, metadata) => {
+          ffmpeg.ffprobe(safeClipPath, (err, metadata) => {
             if (err) {
               rej(err)
               return
             }
-            res(metadata.format.duration || duration)
+            const probed = metadata?.format?.duration
+            res(
+              typeof probed === 'number' && Number.isFinite(probed) && probed > 0
+                ? probed
+                : duration
+            )
           })
         })
+      } catch (probeErr) {
+        console.error(`[Main] Post-swap ffprobe failed for ${clipId}:`, probeErr)
+        warnings.push(`Could not probe trimmed duration: ${probeErr}`)
+      }
 
-        // Step 5: Update metadata - reset trim markers and playhead
-        const metadataDir = join(dirname(clipPath), 'clips-metadata')
+      // Step 5: Always reset trim markers and playhead so stale cuts cannot survive on reload
+      try {
+        const metadataDir = join(dirname(safeClipPath), 'clips-metadata')
+        await ensureLibraryFolder(metadataDir)
         const metadataPath = ensureSafeClipScopedPath(metadataDir, clipId, '.json')
-        if (existsSync(metadataPath)) {
+        const existingInfo = await existingFile(metadataPath)
+        if (existingInfo && (!existingInfo.isFile() || existingInfo.nlink > 1)) {
+          throw new Error('Invalid metadata target.')
+        }
+        if (existingInfo) {
           const existing: Record<string, unknown> = JSON.parse(
             await readFile(metadataPath, 'utf-8')
           )
           existing.trim = { start: 0, end: newDuration }
           existing.playheadPosition = 0
           existing.lastModified = new Date().toISOString()
-          await writeFile(metadataPath, JSON.stringify(existing, null, 2))
+          await writeFile(metadataPath, JSON.stringify(existing, null, 2), 'utf-8')
         }
-      } catch (postSwapErr) {
-        console.error(`[Main] Post-swap metadata update failed for ${clipId}:`, postSwapErr)
-        warning = `Trim succeeded but metadata update failed: ${postSwapErr}`
+      } catch (metaErr) {
+        console.error(`[Main] Post-swap metadata update failed for ${clipId}:`, metaErr)
+        warnings.push(`Metadata update failed: ${metaErr}`)
       }
 
       // Step 5b: Remove backup now that swap is complete
-      try {
-        await fsUnlinkAsync(backupPath)
-      } catch {
-        console.error(`[Main] Failed to remove backup: ${backupPath}`)
+      if (backupCreated) {
+        try {
+          await fsUnlinkAsync(backupPath)
+          backupCreated = false
+        } catch {
+          console.error(`[Main] Failed to remove backup: ${backupPath}`)
+        }
       }
 
-      // Step 6: Delete cached thumbnail and all audio tracks (1..6) so they regenerate
-      try {
-        for (const thumbPath of await getClipThumbnailPaths(clipId)) await fsUnlinkAsync(thumbPath)
-        for (const trackPath of getAllClipAudioCachePaths(clipId)) {
-          if (existsSync(trackPath)) await fsUnlinkAsync(trackPath)
+      // Step 6: Independently delete cached thumbnails and all audio tracks (1..6) so one error
+      // never skips cleaning the remaining cached files.
+      const cachePaths = [
+        ...(await getClipThumbnailPaths(clipId)),
+        ...getAllClipAudioCachePaths(clipId),
+      ]
+      const cacheCleanup = await Promise.allSettled(cachePaths.map(removeFileWithRetry))
+      cacheCleanup.forEach(result => {
+        if (result.status === 'rejected') {
+          console.error(`[Main] Failed to clean cached file for ${clipId}:`, result.reason)
         }
-      } catch (cacheErr) {
-        console.error(`[Main] Failed to clean cached files for ${clipId}:`, cacheErr)
-      }
+      })
 
       console.log(`[Main] Trim in place complete: ${clipId}, new duration: ${newDuration}s`)
 
       // Notify renderer to refresh this clip in the Library
       if (mainWindow) {
-        sendToMain('clip:trimmed', { clipId, filename: basename(clipPath) })
+        sendToMain('clip:trimmed', { clipId, filename: basename(safeClipPath) })
       }
 
+      const warning =
+        warnings.length > 0 ? `Trim succeeded with warnings: ${warnings.join('; ')}` : undefined
       return { success: true, newDuration, warning }
     } catch (error) {
       // Clean up temp file on failure
@@ -3266,13 +3418,11 @@ ipcMain.handle(
           // ignore cleanup error
         }
       }
-      // Clean up backup file if it exists
-      const backupPath = clipPath + '.bak'
-      if (existsSync(backupPath)) {
+      // Restore or clean up our own backup file if swap did not finish
+      if (backupCreated && !swapped && existsSync(backupPath)) {
         try {
-          // Restore backup if original is missing
-          if (!existsSync(clipPath)) {
-            await rename(backupPath, clipPath)
+          if (!existsSync(safeClipPath)) {
+            await rename(backupPath, safeClipPath)
           } else {
             await fsUnlinkAsync(backupPath)
           }
@@ -3282,6 +3432,8 @@ ipcMain.handle(
       }
       console.error('Failed to trim in place:', error)
       throw error
+    } finally {
+      trimmingClips.delete(clipId)
     }
   }
 )
@@ -3415,10 +3567,24 @@ app.whenReady().then(async () => {
           console.error('[Main] Failed to migrate', filename, error)
         }
       }
+
+      if (!isQuitting) {
+        const exportCleanup = await runExportAutoDelete()
+        if (exportCleanup.errors.length > 0) {
+          console.warn('[Cleanup] Export auto-delete warnings:', exportCleanup.errors)
+        }
+      }
     } catch (error) {
       console.error('[Main] Failed to run startup cleanup:', error)
     }
   }, 5000) // Wait 5 seconds after startup to let backend initialize
+
+  exportCleanupTimer = setInterval(() => {
+    void runExportAutoDelete().catch(error =>
+      console.error('[Cleanup] Scheduled export auto-delete failed:', error)
+    )
+  }, EXPORT_AUTO_DELETE_INTERVAL_MS)
+  exportCleanupTimer.unref()
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
@@ -3436,6 +3602,10 @@ app.on('window-all-closed', () => {
 app.on('before-quit', _event => {
   console.log('App is quitting...')
   isQuitting = true
+  if (exportCleanupTimer) {
+    clearInterval(exportCleanupTimer)
+    exportCleanupTimer = null
+  }
   saveWindowStateImmediate()
   stopClipsWatcher()
 })

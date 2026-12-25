@@ -680,3 +680,40 @@ test('game picker retries failed and empty reads and shares a successful list ac
   }
   assert.equal(calls, 4)
 })
+
+test('Settings auto-delete exported clips defaults off, reveals 7-day retention and reports cleaned count', async t => {
+  const savedPayloads = []
+  const { Settings } = renderer({
+    getSettings: async () => ({
+      ...defaults,
+      export: { codec: 'av1', target_size_mb: 10, fps: 'original', resolution: 'original' },
+    }),
+    getMonitors: async () => [],
+    getGpuVendors: async () => [],
+    getAudioDevices: async () => [],
+    saveSettings: async next => {
+      savedPayloads.push(next)
+      return { success: true, restartRequired: false, restarted: false, cleanedExports: 12 }
+    },
+  })('components/Settings/Settings.tsx')
+  const root = await mount(t, Settings)
+  const toggle = () => root.root.findByProps({ 'aria-label': 'Auto-delete exported clips' })
+  const saveButton = () =>
+    root.root.findAllByType('button').find(node => node.children.includes('Save Changes'))
+
+  assert.equal(toggle().props['aria-checked'], false)
+  assert.equal(root.root.findAllByProps({ id: 'export-auto-delete-days' }).length, 0)
+
+  act(() => toggle().props.onClick())
+  assert.equal(toggle().props['aria-checked'], true)
+  const retention = root.root.findByProps({ id: 'export-auto-delete-days' })
+  assert.equal(retention.props.value, '7')
+
+  act(() => retention.props.onChange({ target: { value: '14' } }))
+  await act(async () => saveButton().props.onClick())
+  assert.equal(savedPayloads.length, 1)
+  assert.equal(savedPayloads[0].export.auto_delete_enabled, true)
+  assert.equal(savedPayloads[0].export.auto_delete_days, 14)
+  const status = root.root.findByProps({ role: 'status' })
+  assert.ok(status.children.some(child => String(child).includes('Removed 12 expired exports')))
+})

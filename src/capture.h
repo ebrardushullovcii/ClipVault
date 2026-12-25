@@ -106,6 +106,7 @@ private:
     int preferred_method_ = 1; // The one that worked at the start
     int monitor_attempts_ = 0;
     unsigned long long next_monitor_attempt_ = 0;
+    uint64_t window_source_id_ = 0;
 
     obs_source_t* desktop_audio_ = nullptr;
     obs_source_t* microphone_ = nullptr;

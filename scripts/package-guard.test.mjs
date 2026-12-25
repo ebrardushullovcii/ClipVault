@@ -533,6 +533,16 @@ test('installer keeps settings and startup across upgrades and lets the recorder
   )
   assert.match(
     nsh,
+    /CopyFiles \/SILENT "\$APPDATA\\ClipVault\\settings\.secure\.json" "\$APPDATA\\ClipVault-secure-upgrade-backup\.json"\r?\n\s*\$\{If\} \$\{Errors\}[\s\S]*?Abort/,
+    'secure settings backup failure must abort the upgrade'
+  )
+  assert.match(
+    nsh,
+    /CopyFiles \/SILENT "\$APPDATA\\ClipVault-secure-upgrade-backup\.json" "\$APPDATA\\ClipVault\\settings\.secure\.json"\r?\n\s*\$\{If\} \$\{Errors\}[\s\S]*?\$\{Else\}\r?\n\s*Delete "\$APPDATA\\ClipVault-secure-upgrade-backup\.json"/,
+    'secure settings backup must only be deleted after restore succeeds'
+  )
+  assert.match(
+    nsh,
     /WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "ClipVault" '\$\\"\$INSTDIR\\resources\\bin\\ClipVault\.exe\$\\" --tray'/,
     'Windows must start the recorder with --tray'
   )

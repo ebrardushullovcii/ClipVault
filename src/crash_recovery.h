@@ -24,7 +24,9 @@ void recover_from_hang(const std::string& what);
 // We are closing: from here on a crash or hang simply ends the process.
 void expect_exit();
 
-// How many runs in a row crashed right before this one.
+// How many runs in a row crashed right before this one (excludes render hangs).
 int recent_crashes();
+// How many runs in a row restarted due to a hang right before this one.
+int recent_hangs();
 
 } // namespace clipvault

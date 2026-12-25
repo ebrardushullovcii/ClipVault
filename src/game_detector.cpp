@@ -456,6 +456,11 @@ std::string GameDetector::sanitize_for_filename(const std::string& game_name)
         result.resize(length);
     }
 
+    // Clip IDs ending in a dot or space are invalid on Windows and rejected by the UI.
+    while (!result.empty() && (result.back() == '.' || result.back() == ' ')) {
+        result.pop_back();
+    }
+
     return result;
 }
 

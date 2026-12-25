@@ -87,7 +87,12 @@ Var pid
   ${EndIf}
   ; The saved YouTube sign-in. Uninstallers up to 1.7.0 removed it as well.
   ${If} ${FileExists} "$APPDATA\ClipVault\settings.secure.json"
+    ClearErrors
     CopyFiles /SILENT "$APPDATA\ClipVault\settings.secure.json" "$APPDATA\ClipVault-secure-upgrade-backup.json"
+    ${If} ${Errors}
+      MessageBox MB_OK|MB_ICONSTOP "ClipVault could not back up your saved sign-in data. The installation has been stopped to protect your data." /SD IDOK
+      Abort
+    ${EndIf}
   ${EndIf}
 !macroend
 
@@ -104,8 +109,13 @@ Var pid
   ${EndIf}
   ${If} ${FileExists} "$APPDATA\ClipVault-secure-upgrade-backup.json"
     CreateDirectory "$APPDATA\ClipVault"
+    ClearErrors
     CopyFiles /SILENT "$APPDATA\ClipVault-secure-upgrade-backup.json" "$APPDATA\ClipVault\settings.secure.json"
-    Delete "$APPDATA\ClipVault-secure-upgrade-backup.json"
+    ${If} ${Errors}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "ClipVault could not restore your saved sign-in data. Your backup is in $APPDATA\ClipVault-secure-upgrade-backup.json." /SD IDOK
+    ${Else}
+      Delete "$APPDATA\ClipVault-secure-upgrade-backup.json"
+    ${EndIf}
   ${EndIf}
   ; Preserve startup across old uninstallers and installation-path changes.
   ; Windows starts the recorder, which owns the tray icon.

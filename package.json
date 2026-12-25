@@ -39,6 +39,8 @@
     "test:encoders": "node --test scripts/encoder-select.test.mjs ui/tests/exportEncoders.test.mjs ui/tests/exportSize.test.mjs",
     "test:library": "node --test ui/tests/clipCut.test.mjs",
     "test": "npm run guardrails && npm run test:encoders && npm run test:library && npm run ui:test",
+    "test:fast": "npm run guardrails && npm run test:encoders && npm run test:library",
+    "lint:changed": "node scripts/lint-changed.mjs",
     "ui:dev": "npm --prefix ui run dev",
     "ui:build": "npm --prefix ui run build",
     "ui:build:react": "npm --prefix ui run build:react",

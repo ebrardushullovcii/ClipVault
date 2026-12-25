@@ -62,7 +62,7 @@ Useful scripts are defined in `package.json` and `ui/package.json`.
 
 ## Checks
 
-`npm test` runs repository guardrails, encoder, clip-cut and streaming audio tests, ESLint, clean TypeScript checks and Prettier. The editor, library service and packaged runtime suites need FFmpeg or Electron and run separately. See [Contributing](CONTRIBUTING.md).
+`npm test` runs `guardrails`, `test:encoders`, `test:library` (including the library services), `test:audio`, `test:electron` and `ui:test` (ESLint, clean TypeScript checks and Prettier). Run `npm run test:services` for the library services alone. The MP4 reader fixture skips when FFmpeg is unavailable. The full Electron tests require Electron and FFmpeg. Set `CLIPVAULT_ELECTRON` and `CLIPVAULT_FFMPEG` to their executable paths in a worktree. See [Contributing](CONTRIBUTING.md).
 
 ## Documentation
 

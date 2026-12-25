@@ -2279,7 +2279,8 @@ function startClipsWatcher(directory = getClipsPath()) {
   console.log(`[ClipsWatcher] Watching for new clips in: ${clipsDir}`)
   logThumbnail(`Starting clips watcher on: ${clipsDir}`)
 
-  const watcher = new ClipsWatcher(clipsDir, {
+  // Keep ownership through errors so a folder switch or quit cancels recovery.
+  clipsWatcher = new ClipsWatcher(clipsDir, {
     onAdd: async filename => {
       const filePath = join(clipsDir, filename)
       if (!suppressFileWatcher) {
@@ -2299,14 +2300,8 @@ function startClipsWatcher(directory = getClipsPath()) {
     onError: error => {
       console.error('[ClipsWatcher] Error:', error)
       logThumbnail(`[Watcher] Error: ${error}`)
-      // The folder went away (deleted, drive unplugged). The next library load starts a new watch.
-      if (clipsWatcher === watcher) {
-        clipsWatcher = null
-        watchedClipsPath = null
-      }
     },
   })
-  clipsWatcher = watcher
   watchedClipsPath = clipsDir
 }
 

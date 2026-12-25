@@ -1,8 +1,8 @@
 import test from 'node:test'
 import { execFileSync } from 'node:child_process'
 import assert from 'node:assert/strict'
-import { readFileSync, readdirSync, existsSync } from 'node:fs'
-import { join, dirname } from 'node:path'
+import { readFileSync, readdirSync } from 'node:fs'
+import { join, dirname, win32 } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -28,21 +28,23 @@ test('C++ backend files in src/ use snake_case naming', () => {
 })
 
 test('UI components use PascalCase and hooks use useCamelCase', () => {
-  const compDir = join(root, 'ui/src/renderer/components')
-  if (existsSync(compDir)) {
-    for (const name of readdirSync(compDir)) {
-      if (name.endsWith('.tsx')) {
-        assert.match(name, /^[A-Z][A-Za-z0-9]*\.tsx$/, `Component must be PascalCase: ${name}`)
-      }
-    }
+  // Components live in one folder per screen, so look below the top level too. A folder that
+  // moved or is empty fails here instead of passing without a single name checked.
+  const namesBelow = (rel, pattern) =>
+    readdirSync(join(root, rel), { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile() && pattern.test(entry.name))
+      .map(entry => entry.name)
+
+  const components = namesBelow('ui/src/renderer/components', /\.tsx$/)
+  assert.ok(components.length > 0, 'no components found in ui/src/renderer/components')
+  for (const name of components) {
+    assert.match(name, /^[A-Z][A-Za-z0-9]*\.tsx$/, `Component must be PascalCase: ${name}`)
   }
-  const hookDir = join(root, 'ui/src/renderer/hooks')
-  if (existsSync(hookDir)) {
-    for (const name of readdirSync(hookDir)) {
-      if (name.endsWith('.ts') || name.endsWith('.tsx')) {
-        assert.match(name, /^use[A-Z][A-Za-z0-9]*\.tsx?$/, `Hook must be useCamelCase: ${name}`)
-      }
-    }
+
+  const hooks = namesBelow('ui/src/renderer/hooks', /\.tsx?$/)
+  assert.ok(hooks.length > 0, 'no hooks found in ui/src/renderer/hooks')
+  for (const name of hooks) {
+    assert.match(name, /^use[A-Z][A-Za-z0-9]*\.tsx?$/, `Hook must be useCamelCase: ${name}`)
   }
 })
 
@@ -89,6 +91,7 @@ test('replay saving uses proc_handler_call("save") and handles the "saved" callb
 
 test('clip ID and path containment helpers reject Windows reserved device names and keep inclusive root checks', () => {
   const mainTs = read('ui/src/main/main.ts')
+
   assert.match(
     mainTs,
     /WINDOWS_RESERVED_DEVICE_NAME_REGEX\s*=\s*\/\^\(con\|prn\|aux\|nul\|com\[1-9\]\|lpt\[1-9\]\)/i,
@@ -99,6 +102,38 @@ test('clip ID and path containment helpers reject Windows reserved device names 
     /const isPathWithinRoot[\s\S]{0,250}relativePath === ''/,
     'isPathWithinRoot in main.ts must remain inclusive of root equality (relativePath === "")'
   )
+
+  // Exercise the shipped predicates without booting Electron or starting the recorder.
+  const clipId = /const WINDOWS_RESERVED_FILENAME_CHARS_REGEX[\s\S]*?const isSafeClipId = \(clipId: string\): boolean => \{\r?\n[\s\S]*?\r?\n\}/.exec(mainTs)
+  assert.ok(clipId, 'main.ts must define the clip ID helper and its reserved-name checks')
+  const isSafeClipId = new Function(clipId[0].replace('(clipId: string): boolean', '(clipId)') + '\nreturn isSafeClipId')()
+  for (const name of ['CON', 'con', 'PRN', 'aux', 'NUL', 'nul.mp4', 'COM1', 'com9.txt', 'LPT1', 'lpt9']) {
+    assert.ok(!isSafeClipId(name), `isSafeClipId must reject the Windows device name ${name}`)
+  }
+  for (const name of ['console', 'nullable', 'auxiliary', 'com10', 'lpt0', '2026-12-01_23-33-21_VALORANT']) {
+    assert.ok(isSafeClipId(name), `${name} is not a Windows device name and must stay a valid clip ID`)
+  }
+
+  // Run the helper the app ships on Windows paths: the root itself is inside, a way out is not.
+  const helper = /const isPathWithinRoot = \(rootPath: string, candidatePath: string\): boolean => \{\r?\n([\s\S]*?)\r?\n\}/.exec(mainTs)
+  assert.ok(helper, 'main.ts must keep isPathWithinRoot(rootPath, candidatePath) as a standalone helper')
+  const checkPath = new Function('relative', 'resolve', 'isAbsolute', 'rootPath', 'candidatePath', helper[1])
+  const isPathWithinRoot = checkPath.bind(null, win32.relative, win32.resolve, win32.isAbsolute)
+  const clips = 'D:\\Clips\\ClipVault'
+  assert.equal(
+    isPathWithinRoot(clips, clips),
+    true,
+    'isPathWithinRoot in main.ts must remain inclusive of root equality (relativePath === "")'
+  )
+  assert.equal(isPathWithinRoot(clips, `${clips}\\exported-clips\\a.mp4`), true)
+  for (const outside of [
+    `${clips}\\..\\other\\a.mp4`,
+    `${clips}-copy\\a.mp4`,
+    'D:\\Clips',
+    'C:\\Clips\\ClipVault\\a.mp4',
+  ]) {
+    assert.equal(isPathWithinRoot(clips, outside), false, `isPathWithinRoot must reject ${outside}`)
+  }
 })
 
 test('build preflight blocks only this checkout and reports the locking PID', {

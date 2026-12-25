@@ -1,9 +1,10 @@
 // Compiles the recorder's encoder selection and checks it for GPUs this PC may not have.
-import test, { before, after, describe } from 'node:test'
+import test, { before, describe } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -38,18 +39,34 @@ const intelH264Order = ['obs_qsv11_v2', 'obs_qsv11_soft_v2']
 const intelAv1Order = ['obs_qsv11_av1', 'obs_qsv11_av1_soft']
 
 describe('recorder encoder selection', { skip: compiler ? false : 'needs MinGW g++' }, () => {
-  let dir
   let cli
   before(() => {
-    dir = mkdtempSync(join(tmpdir(), 'clipvault-encoder-select-'))
-    cli = join(dir, 'encoder_select_cli.exe')
-    execFileSync(
-      compiler,
-      ['-std=c++17', '-Wall', '-Wextra', '-Werror', '-static', '-o', cli, 'tests/encoder_select_cli.cpp', 'src/encoder_select.cpp'],
-      { cwd: root, env: { ...process.env, PATH: `${dirname(compiler)}${delimiter}${process.env.PATH}` } }
-    )
+    // Invalidate on toolchain upgrades, flag changes and edits to either source or the header.
+    const sources = ['tests/encoder_select_cli.cpp', 'src/encoder_select.cpp', 'src/encoder_select.h']
+    const flags = ['-std=c++17', '-Wall', '-Wextra', '-Werror', '-static']
+    const { size, mtimeMs } = statSync(compiler)
+    const hash = createHash('sha256').update(JSON.stringify([compiler, size, mtimeMs, flags, sources]))
+    for (const file of sources) hash.update('\0').update(readFileSync(join(root, file)))
+    const dir = join(root, '.cache', 'encoder-select')
+    cli = join(dir, `encoder_select_cli-${hash.digest('hex').slice(0, 24)}.exe`)
+    if (existsSync(cli)) return
+    mkdirSync(dir, { recursive: true })
+    const partial = join(dir, `partial-${process.pid}.exe`)
+    try {
+      execFileSync(compiler, [...flags, '-o', partial, sources[0], sources[1]], {
+        cwd: root,
+        env: { ...process.env, PATH: `${dirname(compiler)}${delimiter}${process.env.PATH}` },
+      })
+      try {
+        renameSync(partial, cli)
+      } catch (error) {
+        // Another test process may already be running the same binary on Windows.
+        if (!existsSync(cli)) throw error
+      }
+    } finally {
+      rmSync(partial, { force: true })
+    }
   })
-  after(() => rmSync(dir, { recursive: true, force: true }))
 
   const run = (...args) => execFileSync(cli, args, { encoding: 'utf8' }).trim().split(/\r?\n/)
   const order = (encoder, codec, renderGpu, registered) =>

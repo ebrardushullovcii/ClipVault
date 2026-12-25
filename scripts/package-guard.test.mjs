@@ -18,6 +18,7 @@ const require = createRequire(import.meta.url)
 const { parsePe } = require('../ui/build/peFile.cjs')
 const { checkRuntimeTree, checkAppBinaries } = require('../ui/build/packageGuard.cjs')
 const manifest = require('../ui/build/runtimeManifest.cjs')
+const { pruneStage, copyIfChanged } = require('../ui/build/stageRuntime.cjs')
 const read = rel => readFileSync(join(root, rel), 'utf8')
 
 // Builds a minimal Windows image with the given import and export tables.
@@ -112,6 +113,37 @@ function makeTree(t, files) {
   }
   return dir
 }
+
+test('package staging preserves listed files and prunes stale paths and type conflicts', t => {
+  const stage = makeTree(t, {
+    'bin/keep.dll': 'keep',
+    'bin/sub/keep.dll': 'nested',
+    'bin/sub/stale.dll': 'stale',
+    'bin/old/plugin.dll': 'stale',
+    'bin/new': 'was a file',
+    'bin/tool.exe/old': 'was a directory',
+    'licenses/keep.txt': 'keep',
+    'licenses/stale.txt': 'obsolete',
+    stray: 'stray',
+  })
+  const files = ['bin/keep.dll', 'bin/sub/keep.dll', 'licenses/keep.txt']
+  pruneStage(stage, [...files, 'bin/new/tool.dll', 'bin/tool.exe'])
+  for (const file of files) assert.ok(existsSync(join(stage, file)), file)
+  for (const file of ['bin/sub/stale.dll', 'bin/old', 'bin/new', 'bin/tool.exe', 'licenses/stale.txt', 'stray']) {
+    assert.ok(!existsSync(join(stage, file)), file)
+  }
+})
+
+test('package staging skips identical bytes and repairs same-size changes', async t => {
+  const dir = makeTree(t, { source: 'good' })
+  const source = join(dir, 'source')
+  const staged = join(dir, 'stage', 'target')
+  assert.equal(await copyIfChanged(source, staged), true)
+  assert.equal(await copyIfChanged(source, staged), false)
+  writeFileSync(staged, 'oops')
+  assert.equal(await copyIfChanged(source, staged), true)
+  assert.equal(readFileSync(staged, 'utf8'), 'good')
+})
 
 const rules = (files, extra = {}) => ({
   files: files.map(to => ({ to })),

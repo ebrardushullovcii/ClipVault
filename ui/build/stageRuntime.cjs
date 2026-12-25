@@ -112,12 +112,46 @@ foreach ($file in $env:CLIPVAULT_VERIFY_FILES.Split('|')) {
   return results
 }
 
-function copyIfChanged(from, to) {
+// Only the package stage belongs to us. Never prune the developer's bin/.
+function pruneStage(root, files) {
+  const expected = new Set(files.map(file => path.normalize(file)))
+  const directories = new Set()
+  for (const file of expected) {
+    const parts = file.split(path.sep)
+    while (parts.length > 1) {
+      parts.pop()
+      directories.add(parts.join(path.sep))
+    }
+  }
+  function visit(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      const relative = path.relative(root, full)
+      if (entry.isDirectory() && directories.has(relative)) {
+        visit(full)
+      } else if (!entry.isFile() || !expected.has(relative) || fs.lstatSync(full).nlink > 1) {
+        // Remove obsolete entries and type conflicts, including links, without following them.
+        fs.rmSync(full, { recursive: true, force: true })
+      }
+    }
+  }
+  const stat = fs.lstatSync(root, { throwIfNoEntry: false })
+  if (!stat) return
+  if (!stat.isDirectory()) throw new Error(`Expected a package staging directory: ${root}`)
+  visit(root)
+}
+
+async function copyIfChanged(from, to, dev = false) {
   const source = fs.statSync(from)
   const target = fs.existsSync(to) ? fs.statSync(to) : null
-  // Timestamps survive a copy only to the precision the file system stores.
-  if (target && target.size === source.size && Math.abs(target.mtimeMs - source.mtimeMs) < 2000)
-    return false
+  if (target && target.size === source.size) {
+    // Only reuse packaged bytes identical to the verified inputs. A timestamp
+    // alone can miss a same-size rebuild or a damaged staged DLL.
+    const unchanged = dev
+      ? Math.abs(target.mtimeMs - source.mtimeMs) < 2000
+      : (await sha256(from)) === (await sha256(to))
+    if (unchanged) return false
+  }
   fs.mkdirSync(path.dirname(to), { recursive: true })
   fs.copyFileSync(from, to)
   fs.utimesSync(to, source.atime, source.mtime)
@@ -170,17 +204,22 @@ async function stageRuntime({ dev = false, log = console.log } = {}) {
 
   const binDir = dev ? roots.backend : path.join(stageRoot, 'bin')
   const licensesDir = path.join(stageRoot, 'licenses')
-  if (!dev) fs.rmSync(stageRoot, { recursive: true, force: true })
+  if (!dev) {
+    pruneStage(stageRoot, [
+      ...wanted.map(file => path.join('bin', file.to)),
+      ...manifest.licenses.map(file => path.join('licenses', file.to)),
+    ])
+  }
 
   let copied = 0
   for (const file of wanted) {
     const target = path.join(binDir, file.to)
     if (path.resolve(target) === path.resolve(sourceOf(file))) continue
-    if (copyIfChanged(sourceOf(file), target)) copied += 1
+    if (await copyIfChanged(sourceOf(file), target, dev)) copied += 1
   }
   if (!dev) {
     for (const file of manifest.licenses)
-      copyIfChanged(sourceOf(file), path.join(licensesDir, file.to))
+      await copyIfChanged(sourceOf(file), path.join(licensesDir, file.to))
   }
 
   // The pinned build must still offer every codec the app can pick. Running
@@ -219,7 +258,7 @@ async function stageRuntime({ dev = false, log = console.log } = {}) {
   return { binDir, licensesDir }
 }
 
-module.exports = { stageRuntime, ensureFfmpeg, verifyVcRuntime, stageRoot }
+module.exports = { stageRuntime, ensureFfmpeg, verifyVcRuntime, stageRoot, pruneStage, copyIfChanged }
 
 if (require.main === module) {
   stageRuntime({ dev: process.argv.includes('--dev') }).catch(error => {

@@ -7,6 +7,15 @@ const { test } = require('node:test')
 const vm = require('node:vm')
 const ts = require('../node_modules/typescript')
 
+const source = ts.transpileModule(
+  readFileSync(
+    process.env.CLIPVAULT_AUDIO_SOURCE ||
+      join(__dirname, '../src/renderer/hooks/useStreamingAudio.ts'),
+    'utf8'
+  ),
+  { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }
+).outputText
+
 // Exercise the real hook, with controllable media clocks and play promises.
 function mount(firstUrl = 'desktop', secondUrl = 'mic') {
   const effects = []
@@ -52,14 +61,6 @@ function mount(firstUrl = 'desktop', secondUrl = 'mic') {
       return new Promise((resolve, reject) => this.requests.push({ resolve, reject }))
     }
   }
-  const source = ts.transpileModule(
-    readFileSync(
-      process.env.CLIPVAULT_AUDIO_SOURCE ||
-        join(__dirname, '../src/renderer/hooks/useStreamingAudio.ts'),
-      'utf8'
-    ),
-    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }
-  ).outputText
   const exports = {}
   vm.runInNewContext(source, {
     exports,
@@ -85,6 +86,10 @@ function mount(firstUrl = 'desktop', secondUrl = 'mic') {
     () => errors.push('error')
   )
   const cleanup = effects.map(effect => effect()).filter(Boolean)
+  // Most tests check their tracks in a loop. Without decoders those loops would check nothing.
+  const urls = [firstUrl, secondUrl].filter(Boolean)
+  assert.equal(tracks.length, urls.length, 'a decoder per track')
+  assert.deepEqual(tracks.map(track => track.src).sort(), urls.sort())
   return {
     hook,
     video,

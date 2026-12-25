@@ -54,6 +54,7 @@ interface EditorProps {
     clipId: string,
     direction: 'previous' | 'next'
   ) => { clip: ClipInfo; metadata: VideoMetadata } | null
+  skipSeconds?: number
   exportDefaults?: ExportDefaults
 }
 
@@ -202,6 +203,7 @@ export const Editor: FC<EditorProps> = ({
   onSave,
   onOpenClip,
   getAdjacentClip,
+  skipSeconds = 5,
   exportDefaults,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null)
@@ -269,9 +271,6 @@ export const Editor: FC<EditorProps> = ({
   const [audioExtractionKey, setAudioExtractionKey] = useState(0)
   const hasRetriedAudioDecodeRef = useRef(false)
   const forceAudioReextractRef = useRef(false)
-
-  // Editor settings
-  const [skipSeconds, setSkipSeconds] = useState(5)
 
   // Export state
   const [isExporting, setIsExporting] = useState(false)
@@ -365,21 +364,6 @@ export const Editor: FC<EditorProps> = ({
     },
     [setCurrentTime]
   )
-
-  // Load settings
-  useEffect(() => {
-    const loadSettings = async () => {
-      try {
-        const data = await window.electronAPI.getSettings()
-        if (data && data.editor) {
-          setSkipSeconds(data.editor.skip_seconds || 5)
-        }
-      } catch (error) {
-        console.error('Failed to load settings:', error)
-      }
-    }
-    loadSettings()
-  }, [])
 
   // Load editor state from disk
   useEffect(() => {

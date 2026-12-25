@@ -167,13 +167,13 @@ test('a forced worker replaces the picture written by the overlapping pre-trim j
   assert.deepEqual(writes, [1, 2])
 })
 
-test('startup lists each folder once, bounds metadata reads and shares the visible worker', async () => {
+test('startup reuses the clip listing, bounds metadata reads and shares the visible worker', async () => {
   const ids = Array.from({ length: 130 }, (_, i) => 'clip' + i)
   const metadataDir = join('clips', 'clips-metadata')
   const folders = {
     clips: [...ids.map(id => id + '.mp4'), 'no-metadata.mp4', 'gone.mp4', 'con.mp4', 'notes.txt'],
     [metadataDir]: ids.map(id => id + '.JSON'),
-    thumbs: ['clip2.cut-1000.jpg', 'clip3.jpg', 'clip4.cut-2000.jpg'],
+    thumbs: ['clip2.cut-1000.jpg', 'CLIP3.jpg', 'clip4.cut-2000.jpg'],
   }
   const listings = []
   const removed = []
@@ -187,7 +187,7 @@ test('startup lists each folder once, bounds metadata reads and shares the visib
   const worker = loadWorker({
     thumbnailQueue: queue,
     isSafeClipId: id => id !== 'con',
-    getClipsPath: () => 'clips',
+    isQuitting: false,
     thumbnailsPath: 'thumbs',
     join,
     pictureFile,
@@ -228,7 +228,7 @@ test('startup lists each folder once, bounds metadata reads and shares the visib
     setTimeout: resolve => resolve(),
     logThumbnail: assert.fail,
   })
-  const startup = worker.preGenerateThumbnails()
+  const startup = worker.preGenerateThumbnails('clips', folders.clips)
   await queued.promise
   const request = id => worker.generateClipThumbnail(id, join('clips', id + '.mp4'), 2000, true)
   const visible = request('clip7')
@@ -236,7 +236,7 @@ test('startup lists each folder once, bounds metadata reads and shares the visib
   assert.equal(request('clip7'), visible)
   block.resolve()
   await Promise.all([startup, visible, other])
-  assert.deepEqual(listings, ['clips', 'thumbs', metadataDir])
+  assert.deepEqual(listings, ['thumbs', metadataDir])
   assert.equal(peak, 64)
   assert.equal(reads, 130)
   assert.deepEqual(removed, [join('thumbs', 'clip2.cut-1000.jpg')])
@@ -252,12 +252,33 @@ test('startup lists each folder once, bounds metadata reads and shares the visib
   await assert.rejects(worker.generateClipThumbnail('bad', 'wrong.mp4'), /does not match/)
 })
 
-test('input and output discovery share a single process for two seconds, failures retry', async t => {
-  t.mock.timers.enable({ apis: ['Date'] })
+test('startup skips cached pictures without any per-clip sync checks and stops on quit', async () => {
+  const worker = loadWorker({
+    isQuitting: false,
+    thumbnailsPath: 'thumbs',
+    join,
+    isSafeClipId: () => true,
+    readdir: async dir => (dir === 'thumbs' ? ['CLIP.jpg'] : []),
+    pictureFile,
+    parsePictureFile,
+    existsSync: assert.fail,
+    logThumbnail: assert.fail,
+  })
+  await worker.preGenerateThumbnails('clips', ['clip.mp4'])
+  await loadWorker({
+    isQuitting: true,
+    readdir: assert.fail,
+    logThumbnail: assert.fail,
+  }).preGenerateThumbnails('clips', ['clip.mp4'])
+})
+
+test('audio discovery shares only an in-flight listing and retries failures immediately', async () => {
   let calls = 0
   const read = audioDeviceReader(async () => {
     calls++
     if (calls === 2) throw new Error('failed')
+    if (calls === 3) return 'broken'
+    if (calls === 4) return '[{"type":"input","id":"new mic"}]'
     return '[{"type":"output","id":"speaker"},{"type":"input","id":"mic"}]'
   })
   const [out, mic] = await Promise.all([read('output'), read('input')])
@@ -269,11 +290,9 @@ test('input and output discovery share a single process for two seconds, failure
     mic.map(d => d.id),
     ['mic']
   )
-  t.mock.timers.tick(1999)
-  await read('input')
   assert.equal(calls, 1)
-  t.mock.timers.tick(1)
   await assert.rejects(read('output'), /failed/)
-  await read('input')
-  assert.equal(calls, 3)
+  await assert.rejects(read('input'), SyntaxError)
+  assert.deepEqual(await read('input'), [{ type: 'input', id: 'new mic' }])
+  assert.equal(calls, 4)
 })

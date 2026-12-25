@@ -27,7 +27,7 @@ import {
   rename,
   copyFile,
 } from 'fs/promises'
-import { existsSync, readFileSync, appendFileSync } from 'fs'
+import { existsSync, readFileSync, statSync, appendFileSync } from 'fs'
 import ffmpeg from 'fluent-ffmpeg'
 import { execFile, type ChildProcess } from 'child_process'
 import { constants as osConstants, cpus, setPriority } from 'os'
@@ -394,20 +394,27 @@ const defaultClipsPath = (() => {
   return join(synced ? app.getPath('home') : videos, 'ClipVault')
 })()
 
-// Get clips path from settings file
+// A settings save, backup restore or external edit can change the library between IPC calls.
+let cachedClipsPath: { version: string; path: string } | undefined
+
 function getClipsPath(): string {
   try {
     const settingsPath = getSettingsPath()
-    if (existsSync(settingsPath)) {
-      const content = readFileSync(settingsPath, 'utf-8')
-      const settings = JSON.parse(content)
-      if (typeof settings.output_path === 'string' && settings.output_path.trim()) {
-        return settings.output_path.trim()
-      }
+    const info = statSync(settingsPath, { throwIfNoEntry: false })
+    if (info) {
+      const version = `${info.mtimeMs}|${info.size}|${info.ctimeMs}|${info.ino}`
+      if (cachedClipsPath?.version === version) return cachedClipsPath.path
+      const settings = JSON.parse(readFileSync(settingsPath, 'utf-8'))
+      const path =
+        (typeof settings.output_path === 'string' && settings.output_path.trim()) ||
+        defaultClipsPath
+      cachedClipsPath = { version, path }
+      return path
     }
   } catch (error) {
     console.error('Failed to read clips path from settings:', error)
   }
+  cachedClipsPath = undefined
   return defaultClipsPath
 }
 
@@ -953,6 +960,8 @@ async function replaceSettingsFile(path: string, value: object) {
   const partial = path + '.partial'
   await writeFile(partial, JSON.stringify(value, null, 2), { encoding: 'utf-8', flush: true })
   await rename(partial, path)
+  // Covers settings:save, startup preferences and legacy credential migration.
+  if (path === getSettingsPath()) cachedClipsPath = undefined
 }
 
 // Keep older builds' secure file readable without exposing sharing credentials to the UI.
@@ -1057,8 +1066,12 @@ const repairSettings = async (): Promise<void> => {
   if (!existsSync(settingsPath) || (await readSettingsFile(settingsPath))) return
   const damagedPath = `${settingsPath}.damaged`
   await rename(settingsPath, damagedPath)
+  cachedClipsPath = undefined
   const recovered = await readSettingsFile(`${settingsPath}.backup`)
-  if (recovered) await copyFile(`${settingsPath}.backup`, settingsPath)
+  if (recovered) {
+    await copyFile(`${settingsPath}.backup`, settingsPath)
+    cachedClipsPath = undefined
+  }
   console.warn(
     `[Settings] ${recovered ? 'Restored the last good settings' : 'Settings were unreadable'}; kept the damaged file as ${damagedPath}`
   )
@@ -2202,19 +2215,19 @@ ipcMain.handle('clips:getVideoMetadata', async (_, videoPath: string) => {
 })
 
 // Fill missing thumbnails without delaying already-cached clips, newest clips first.
-async function preGenerateThumbnails() {
+async function preGenerateThumbnails(clipsDir: string, files: string[]) {
   try {
-    const clipsDir = getClipsPath()
+    if (isQuitting) return
     const metadataDir = join(clipsDir, 'clips-metadata')
-    const [files, pictures, metadata] = await Promise.all([
-      readdir(clipsDir),
+    const [pictures, metadata] = await Promise.all([
       readdir(thumbnailsPath).catch(() => [] as string[]),
       readdir(metadataDir).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== 'ENOENT') throw error
         return [] as string[]
       }),
     ])
-    const existing = new Set(pictures)
+    if (isQuitting) return
+    const existing = new Set(pictures.map(file => file.toLowerCase()))
     const names = new Set(metadata.map(file => file.toLowerCase()))
     const ids = files
       .filter(file => file.endsWith('.mp4'))
@@ -2223,7 +2236,7 @@ async function preGenerateThumbnails() {
       .filter(isSafeClipId)
     const cuts = new Map(
       await mapLimited(ids, 64, async clipId => {
-        if (!names.has(clipId.toLowerCase() + '.json')) return [clipId, 0] as const
+        if (isQuitting || !names.has(clipId.toLowerCase() + '.json')) return [clipId, 0] as const
         const path = ensureSafeClipScopedPath(metadataDir, clipId, '.json')
         const data = await readFile(path, 'utf-8')
           .then(content => JSON.parse(content) as unknown)
@@ -2232,18 +2245,16 @@ async function preGenerateThumbnails() {
       })
     )
     // Pictures of cuts that were moved since.
-    for (const file of existing) {
+    for (const file of pictures) {
+      if (isQuitting) return
       const picture = parsePictureFile(file)
       if (!picture?.cutMs || (cuts.get(picture.clipId) ?? picture.cutMs) === picture.cutMs) continue
       await removeFileWithRetry(join(thumbnailsPath, file)).catch(() => {})
     }
     for (const [clipId, cutMs] of cuts) {
-      // The library can have asked for it in the meantime.
-      if (
-        existing.has(pictureFile(clipId, cutMs)) ||
-        deletingClips.has(clipId) ||
-        existsSync(ensureSafeClipThumbnailPath(clipId, cutMs))
-      )
+      if (isQuitting) return
+      // The queue worker rechecks the disk if a visible card filled a gap since the listing.
+      if (existing.has(pictureFile(clipId, cutMs).toLowerCase()) || deletingClips.has(clipId))
         continue
       await generateClipThumbnail(clipId, join(clipsDir, `${clipId}.mp4`), cutMs).catch(error =>
         logThumbnail('Pre-generation failed: ' + clipId + ': ' + error)
@@ -2823,21 +2834,18 @@ ipcMain.handle(
       const clipPath = recordingPath(root, source)
       const exportedClipsPath = join(root, 'exported-clips')
       const outputPath = mp4Path(exportedClipsPath, exportFilename)
-      await recordingStats(clipPath)
+      const sourceStats = await recordingStats(clipPath)
       await ensureLibraryFolder(exportedClipsPath)
       if (await existingFile(outputPath)) throw new Error('Export already exists.')
 
-      // Probe the audio streams so we never map one that is missing, and the picture size
-      const streams = await new Promise<ffmpeg.FfprobeStream[]>(resolveProbe => {
-        ffmpeg.ffprobe(clipPath, (err, data) => resolveProbe((!err && data?.streams) || []))
-      })
-      const probedStreamCount =
-        streams.length > 0 ? streams.filter(s => s.codec_type === 'audio').length : 6
-      const videoStream = streams.find(s => s.codec_type === 'video')
-      const [rate, scale] = (videoStream?.r_frame_rate ?? '60/1').split('/').map(Number)
+      // Use the validated file stamp. A cache miss reads the MP4 index or falls back to ffprobe.
+      const video = await videoMetadataCache
+        .get(clipPath, async () => sourceStats)
+        .catch(() => null)
+      const probedStreamCount = video?.audioCodecs.length ?? 6
       const requestedShape: ExportShape = {
-        height: Number(exportResolution?.split('x')[1]) || videoStream?.height || 1080,
-        fps: exportFps ?? (Math.round(rate / (scale || 1)) || 60),
+        height: Number(exportResolution?.split('x')[1]) || video?.height || 1080,
+        fps: exportFps ?? (Math.round(video?.fps ?? 60) || 60),
       }
 
       const requestedAudioTracks: Array<{ streamIndex: number; volume: number }> =
@@ -2990,16 +2998,23 @@ ipcMain.handle(
           // start playback before reading the whole file.
           command.outputOptions(['-movflags', '+faststart'])
 
+          // A fluent-ffmpeg 'progress' listener silently starts another ffprobe per pass.
+          // FFmpeg can report the output clock directly, including for trimmed stream copies.
+          if (!sample) {
+            command.outputOptions(['-progress', 'pipe:2', '-nostats'])
+            command.on('stderr', line => {
+              if (line.startsWith('out_time=')) {
+                sendToMain('export:progress', {
+                  exportFilename,
+                  percent: exportPercent(line.slice('out_time='.length), duration),
+                })
+              }
+            })
+          }
+
           command
             .on('start', () => {
               runBelowOthers(command)
-            })
-            .on('progress', progress => {
-              if (!sample)
-                sendToMain('export:progress', {
-                  exportFilename,
-                  percent: exportPercent(progress.timemark, duration, progress.percent),
-                })
             })
             .on('end', () => {
               resolve()
@@ -3369,7 +3384,16 @@ app.whenReady().then(async () => {
   setTimeout(async () => {
     try {
       console.log('[Main] Running orphaned cache cleanup on startup...')
-      const result = await cleanupOrphanedCache(getClipsPath(), thumbnailsPath)
+      if (isQuitting) return
+      const clipsPath = getClipsPath()
+      const clipFiles = await readdir(clipsPath)
+      const result = await cleanupOrphanedCache(
+        clipsPath,
+        thumbnailsPath,
+        clipFiles,
+        () => isQuitting
+      )
+      if (isQuitting) return
       if (result.deletedCount > 0) {
         console.log(`[Main] Cleaned up ${result.deletedCount} orphaned cache files`)
       }
@@ -3377,17 +3401,18 @@ app.whenReady().then(async () => {
         console.warn('[Main] Cleanup errors:', result.errors)
       }
 
-      const clipsPath = getClipsPath()
-      const clipNames = new Set(await readdir(clipsPath))
+      const clipNames = new Set(clipFiles)
       await videoMetadataCache.load()
+      if (isQuitting) return
       videoMetadataCache.prune(
         path => dirname(path) === resolve(clipsPath) && !clipNames.has(basename(path))
       )
 
       // Pre-generate thumbnails in background
-      void preGenerateThumbnails()
+      void preGenerateThumbnails(clipsPath, clipFiles)
 
       for (const filename of clipNames) {
+        if (isQuitting) return
         if (!filename.endsWith('.clipvault.json')) continue
         try {
           await migrateMetadata(clipsPath, filename)

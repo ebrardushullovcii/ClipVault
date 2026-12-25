@@ -23,7 +23,7 @@ const bundle = file =>
 
 // Register the actual IPC handlers without running app.whenReady, a recorder or any subprocess.
 const code = bundle('main')
-async function setup(t) {
+async function setup(t, { ffmpeg = {}, fs = require('fs') } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'clipvault-ipc-'))
   t.after(() => rm(dir, { recursive: true, force: true, maxRetries: 5 }))
   const root = join(dir, 'videos', 'ClipVault')
@@ -99,7 +99,8 @@ async function setup(t) {
   const load = id => {
     if (id === 'electron') return electron
     if (id === './recorder') return { setStartWithWindows: async () => async () => {} }
-    if (id === 'fluent-ffmpeg') return {}
+    if (id === 'fluent-ffmpeg') return ffmpeg
+    if (id === 'fs') return fs
     return require(id)
   }
   const api = new Function(
@@ -108,7 +109,7 @@ async function setup(t) {
     'console',
     '__dirname',
     code +
-      '\nreturn { createWindow, migrateMetadata, migrateLegacyCredentials, persistNormalizedSettings, validateExportSharePath, preview: () => exportPreview?.window, window: () => mainWindow }'
+      '\nreturn { createWindow, cleanupOrphanedCache, getClipsPath, repairSettings, migrateMetadata, migrateLegacyCredentials, persistNormalizedSettings, validateExportSharePath, preview: () => exportPreview?.window, window: () => mainWindow }'
   )(load, proc, { log() {}, warn() {}, error() {} }, dir)
   await api.createWindow()
   const win = api.window()
@@ -361,4 +362,112 @@ test('recorder watch coalesces bursts and releases the watcher, debounce and pol
   t.mock.timers.tick(10000)
   assert.equal(closed, 1)
   assert.equal(reads, 1)
+})
+
+test('clips path follows file versions, retries bad JSON and invalidates even for identical stamps', async t => {
+  const fs = require('fs')
+  const read = t.mock.fn(fs.readFileSync)
+  let stamp
+  const { dir, root, getClipsPath, repairSettings, persistNormalizedSettings } = await setup(t, {
+    fs: { ...fs, readFileSync: read, statSync: (...args) => stamp ?? fs.statSync(...args) },
+  })
+  const path = join(dir, 'ClipVault', 'settings.json')
+  await mkdir(dirname(path))
+  await writeFile(path, JSON.stringify({ output_path: ' first ' }))
+  read.mock.resetCalls()
+  assert.equal(getClipsPath(), 'first')
+  assert.equal(getClipsPath(), 'first')
+  assert.equal(read.mock.callCount(), 1)
+  await writeFile(path, JSON.stringify({ output_path: 'longer path' }))
+  assert.equal(getClipsPath(), 'longer path')
+  stamp = { mtimeMs: 1, size: 50 }
+  await writeFile(path, '{')
+  assert.equal(getClipsPath(), root)
+  await writeFile(path, JSON.stringify({ output_path: 'retry' }))
+  assert.equal(getClipsPath(), 'retry')
+  await persistNormalizedSettings({ output_path: 'saved' })
+  assert.equal(getClipsPath(), 'saved')
+  await writeFile(path, '{')
+  await repairSettings()
+  assert.equal(getClipsPath(), 'retry')
+  await writeFile(path, JSON.stringify({ output_path: 'external' }))
+  stamp.mtimeMs++
+  assert.equal(getClipsPath(), 'external')
+})
+
+test('export reuses metadata, probes changed nonstandard files and preserves the six-track fallback', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const options = []
+  const ffmpeg = () => {
+    const command = new EventEmitter()
+    for (const method of ['seekInput', 'inputOptions', 'duration', 'videoCodec', 'noAudio'])
+      command[method] = () => command
+    command.outputOptions = args => {
+      options.push(...args)
+      return command
+    }
+    command.save = () => {
+      assert.equal(command.listenerCount('progress'), 0, 'fluent progress would spawn ffprobe')
+      command.emit('stderr', 'out_time=00:00:00.5')
+      command.emit('end')
+    }
+    return command
+  }
+  ffmpeg.ffprobe = t.mock.fn((_, done) =>
+    done(null, {
+      streams: [
+        { codec_type: 'video', height: 720, r_frame_rate: '30000/1001' },
+        { codec_type: 'audio', codec_name: 'opus' },
+      ],
+      format: { duration: 2 },
+    })
+  )
+  const { root, invoke, win } = await setup(t, { ffmpeg })
+  win.webContents.isDestroyed = () => false
+  win.webContents.send = t.mock.fn()
+  const clipPath = join(root, 'source.mp4')
+  await writeFile(clipPath, 'unusual')
+  await invoke('clips:getVideoMetadata', clipPath)
+  const run = async () => {
+    options.length = 0
+    const result = await invoke('editor:exportClip', {
+      clipPath,
+      exportFilename: 'output.mp4',
+      trimStart: 0,
+      trimEnd: 1,
+      audioTracks: [{ index: 6, enabled: true, volume: 1 }],
+    })
+    assert.equal(result.success, true, result.error)
+  }
+  await run()
+  assert.equal(ffmpeg.ffprobe.mock.callCount(), 1)
+  assert.ok(!options.includes('-map 0:a:5'))
+  assert.deepEqual(win.webContents.send.mock.calls[0].arguments, [
+    'export:progress',
+    { exportFilename: 'output.mp4', percent: 50 },
+  ])
+  await writeFile(clipPath, 'changed content')
+  ffmpeg.ffprobe.mock.mockImplementationOnce((_, done) => done(new Error('probe failed')))
+  await run()
+  assert.equal(ffmpeg.ffprobe.mock.callCount(), 2)
+  assert.ok(options.includes('-map 0:a:5'))
+  await run()
+  assert.equal(ffmpeg.ffprobe.mock.callCount(), 3)
+  assert.ok(!options.includes('-map 0:a:5'))
+})
+
+test('startup cleanup honors the shared listing and leaves remaining files alone at quit', async t => {
+  const { dir, cleanupOrphanedCache } = await setup(t)
+  const thumbs = join(dir, 'thumbs')
+  await mkdir(join(thumbs, 'audio'), { recursive: true })
+  const keep = join(thumbs, 'Keep.jpg')
+  const orphan = join(thumbs, 'gone.jpg')
+  const audio = join(thumbs, 'audio', 'gone_track1.m4a')
+  for (const file of [keep, orphan, audio]) await writeFile(file, 'fixture')
+  // Deliberately no clips directory. Cleanup must use the supplied list.
+  const args = [join(dir, 'missing'), thumbs, ['keep.mp4']]
+  assert.deepEqual(await cleanupOrphanedCache(...args, () => true), { deletedCount: 0, errors: [] })
+  assert.deepEqual(await cleanupOrphanedCache(...args), { deletedCount: 2, errors: [] })
+  assert.equal(await readFile(keep, 'utf8'), 'fixture')
+  for (const file of [orphan, audio]) await assert.rejects(readFile(file), { code: 'ENOENT' })
 })

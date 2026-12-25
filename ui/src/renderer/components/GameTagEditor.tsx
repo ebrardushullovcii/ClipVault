@@ -77,7 +77,7 @@ export const GameTagEditor: React.FC<GameTagEditorProps> = ({
   const {
     searchQuery,
     selectedGame,
-    gamesList,
+    gamesList: cachedGames,
     loading,
     setSearchQuery,
     setSelectedGame,
@@ -85,38 +85,29 @@ export const GameTagEditor: React.FC<GameTagEditorProps> = ({
     setLoading,
   } = useGameTagEditorStore()
 
+  const gamesList = cachedGames.length ? cachedGames : BUILTIN_GAMES
   const searchInputRef = useRef<HTMLInputElement>(null)
 
-  // Load games database
   useEffect(() => {
+    if (!isOpen) return
+    setSelectedGame(currentGame)
+    setSearchQuery('')
+
+    // The library and editor share the store. Only a successful read lasts for the session.
+    const state = useGameTagEditorStore.getState()
+    if (state.loading || state.gamesList.length) return
     const loadGames = async () => {
       setLoading(true)
-      let loadedGames: GameEntry[] = []
-
       try {
-        const response = await window.electronAPI.getGamesDatabase()
-        if (response.success && response.data?.games && Array.isArray(response.data.games)) {
-          loadedGames = response.data.games
-          console.log('[GameTagEditor] Loaded games from IPC API')
-        }
+        const { success, data } = await window.electronAPI.getGamesDatabase()
+        if (success && Array.isArray(data?.games) && data.games.length) setGamesList(data.games)
       } catch {
-        console.log('[GameTagEditor] IPC API failed, using fallback')
+        // Keep the built-in list visible and retry next time the picker opens.
+      } finally {
+        setLoading(false)
       }
-
-      if (loadedGames.length === 0) {
-        console.log(`[GameTagEditor] Using built-in games list (${BUILTIN_GAMES.length} games)`)
-        loadedGames = BUILTIN_GAMES
-      }
-
-      setGamesList(loadedGames)
-      setLoading(false)
     }
-
-    if (isOpen) {
-      void loadGames()
-      setSelectedGame(currentGame)
-      setSearchQuery('')
-    }
+    void loadGames()
   }, [currentGame, isOpen, setGamesList, setLoading, setSearchQuery, setSelectedGame])
 
   // Focus search input when modal opens

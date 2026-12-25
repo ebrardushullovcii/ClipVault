@@ -71,7 +71,8 @@
     "afterPack": "build/afterPack.cjs",
     "files": [
       "dist/**/*",
-      "node_modules/**/*"
+      "node_modules/**/*",
+      "!**/node_modules/fluent-ffmpeg/{coverage,doc,OLD,tools,.vscode,Makefile}"
     ],
     "extraResources": [
       {

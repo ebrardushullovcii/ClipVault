@@ -13,7 +13,7 @@ This project is primarily a personal tool that I'm sharing. While contributions 
 
 1. **Check existing issues** - Look for open issues or create one to discuss changes
 2. **Fork and branch** - Create a feature branch from the default branch (`master`/`main`)
-3. **Follow the style** - Match existing code style (see AGENTS.md)
+3. **Follow the style** - ESLint and Prettier check it (`npm run lint`, `npm run format:check`)
 4. **Test your changes** - Always test the packaged version, not just dev mode
 5. **Submit a PR** - Include a clear description of what changed and why
 
@@ -46,9 +46,11 @@ npm --prefix ui run lint
 npm --prefix ui run test:ui
 ```
 
-Use a Windows runner for backend builds and packaging.
+For named UI files, run `npm run lint:files -- ui/src/main/main.ts` or `npm run format:files -- ui/src/main/main.ts`. Both also accept paths relative to `ui/`. Formatting writes the named files. To check without writing, use `node scripts/ui-tool.mjs prettier --check ui/src/main/main.ts` from the root.
 
-For agent-specific context, see [AGENTS.md](AGENTS.md), [docs/GOALS.md](docs/GOALS.md), and [docs/DECISIONS.md](docs/DECISIONS.md).
+Use a Windows runner for backend builds and packaging. Run `npm run doctor:agent` for environment and process diagnostics. For an authorized unpacked UI test, `node scripts/run-app.mjs start` uses a separate profile under `.cache/` and refuses to launch while a recorder is active. Use `status` or `stop` with the same profile. Stop targets only the launched window. The native recorder is a separate process with a machine-wide lock.
+
+For agent-specific context, see [AGENTS.md](AGENTS.md).
 
 ## Questions?
 

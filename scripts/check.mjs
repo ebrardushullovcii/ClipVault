@@ -21,7 +21,10 @@ const cached = name =>
   quick ? ['--cache', '--cache-strategy', 'content', '--cache-location', join(cache, name)] : []
 const tests = ['scripts', 'ui/tests'].flatMap(dir =>
   readdirSync(join(root, dir))
-    .filter(file => file.endsWith('.test.mjs'))
+    .filter(
+      file =>
+        file.endsWith('.test.mjs') || (dir === 'ui/tests' && file === 'streamingAudio.test.cjs')
+    )
     .map(file => join(dir, file))
 )
 

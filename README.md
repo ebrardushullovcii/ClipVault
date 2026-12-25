@@ -33,7 +33,7 @@ The Windows installer and portable downloads are not code-signed, so Windows may
 
 ## How it is built
 
-A C++ backend uses libobs for capture, encoding and replay-buffer saves. Electron runs the desktop shell and React renders the library and editor. The [architecture decisions](docs/DECISIONS.md) explain the capture pipeline, audio tracks and packaging choices.
+A C++ backend uses libobs for capture, encoding and replay-buffer saves. Electron runs the desktop shell and React renders the library and editor. The rules the capture pipeline must keep are checked by `scripts/guardrails.test.mjs`. The [changelog](CHANGELOG.md) records the audio-track and packaging choices.
 
 ### Project structure
 
@@ -43,7 +43,7 @@ ClipVault/
 |-- ui/            # Electron + React frontend
 |-- bin/           # Backend build output and bundled runtime source
 |-- config/        # Default settings and game database assets
-\-- docs/          # Product goals and durable technical decisions
+\-- scripts/       # Build helpers and guardrail tests
 ```
 
 ## Building from source
@@ -62,12 +62,10 @@ Useful scripts are defined in `package.json` and `ui/package.json`.
 
 ## Checks
 
-`npm test` runs ESLint, TypeScript and formatting checks; it does not run the behavioural regression tests in `ui/tests/`. Those cover editor, audio and packaged-runtime behaviour. Packaged-app checks are separate from static validation; see [Contributing](CONTRIBUTING.md).
+`npm test` runs repository guardrails, encoder, clip-cut and streaming audio tests, ESLint, clean TypeScript checks and Prettier. The editor, library service and packaged runtime suites need FFmpeg or Electron and run separately. See [Contributing](CONTRIBUTING.md).
 
 ## Documentation
 
-- [Product goals](docs/GOALS.md): product goals, boundaries, and source-of-truth guidance.
-- [Architecture decisions](docs/DECISIONS.md): durable architecture and implementation rationale.
 - [Changelog](CHANGELOG.md): release history.
 - [Contributing](CONTRIBUTING.md): contributor guidance.
 

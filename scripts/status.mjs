@@ -12,6 +12,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { freemem, tmpdir, totalmem } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { age, processes } from './processes.mjs'
 import { readEnd, statusFile } from './diagnostics.mjs'
 import { parseArgs, promisify } from 'node:util'
 
@@ -54,13 +55,6 @@ function newest(dir) {
   }
   return latest
 }
-function age(ms) {
-  if (!ms) return 'missing'
-  const minutes = (Date.now() - ms) / 60000
-  if (minutes < 90) return `${Math.round(minutes)} min ago`
-  if (minutes < 48 * 60) return `${Math.round(minutes / 60)} h ago`
-  return `${Math.round(minutes / 1440)} d ago`
-}
 // By file time, as make sees it: a checkout or pull also makes sources newer.
 function built(output, ...sources) {
   const at = mtime(output)
@@ -89,58 +83,11 @@ async function git(...parameters) {
   }
 }
 
-// Window and recorder are both ClipVault.exe; the path tells them and their copies apart.
-async function processes() {
-  if (process.platform !== 'win32') return []
-  const environment = { ...process.env }
-  // PowerShell 7 points PSModulePath at modules Windows PowerShell cannot load.
-  for (const name of Object.keys(environment)) {
-    if (name.toLowerCase() === 'psmodulepath') delete environment[name]
-  }
-  const script =
-    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Get-Process ClipVault -ErrorAction SilentlyContinue | ForEach-Object { '{0}|{1}|{2:o}' -f $_.Id, $_.Path, $_.StartTime }; exit 0"
-  try {
-    const { stdout } = await run(
-      join(
-        process.env.SystemRoot ?? 'C:\\Windows',
-        'System32',
-        'WindowsPowerShell',
-        'v1.0',
-        'powershell.exe'
-      ),
-      ['-NoProfile', '-NonInteractive', '-Command', script],
-      { env: environment, windowsHide: true, timeout: 5000, encoding: 'utf8' }
-    )
-    return stdout
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map(line => {
-        const [pid, path, started] = line.split('|')
-        const lower = (path ?? '').toLowerCase()
-        const copy = lower.startsWith(paths.installed.toLowerCase() + '\\')
-          ? 'installed'
-          : lower.startsWith(paths.packaged.toLowerCase() + '\\')
-            ? 'win-unpacked'
-            : lower.startsWith(join(root, 'bin').toLowerCase() + '\\')
-              ? 'dev bin'
-              : 'other'
-        const role = !path
-          ? 'unknown'
-          : /\\(resources\\)?bin\\clipvault\.exe$/.test(lower)
-            ? 'recorder'
-            : 'window'
-        return { pid: Number(pid), role, copy, path, started: age(Date.parse(started)) }
-      })
-  } catch (error) {
-    return [{ error: `could not list processes: ${error.message.split('\n')[0]}` }]
-  }
-}
-
 const [branch, head, changes, running] = await Promise.all([
   git('branch', '--show-current'),
   git('log', '-1', '--format=%h %s'),
   git('status', '--porcelain'),
-  processes(),
+  processes(root),
 ])
 
 const rootPackage = json(join(root, 'package.json'))

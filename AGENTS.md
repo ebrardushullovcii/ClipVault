@@ -1,16 +1,14 @@
 # ClipVault
 
-C++ libobs backend in `src/`, Electron/React UI in `ui/`. Run `npm test` before handing work back (`npm run test:fast` and `npm run lint:changed` while iterating); verify backend/packaging changes in a packaged build (`npm run package:dir` makes `ui/release/win-unpacked` without the installers; build installers only for a release or when the installer itself changed). Never commit/push/release without explicit permission.
+C++ libobs in `src/`, Electron/React in `ui/`. Require explicit owner approval to commit, push, release or use `--admin` to merge (honor prior approval).
 
-## Fast loop
-
-- `npm run check` runs Node tests, lint, renderer/main/preload types and formatting in parallel. `npm.cmd run check -- --quick` reuses UI caches and can miss cross-file lint errors. Keep `npm test` as the PR gate.
-- `npm run status` shows build ages, installed and running copies with full paths, recorder state and the last eight log lines. Use `node scripts/status.mjs --json --log 0` for a compact snapshot without logs.
-- `node scripts/wait-for.mjs --file build.log --match "done" --fail "ERROR" --timeout 60` watches the last 8 MiB. Combine conditions like `--recorder recording`, `--pid-exit <pid>`, `--port 5173`, `--gone <lock>` or `--stable <file>`. Timeout is in seconds and exits 124.
-- Run long-lived servers and authorized app launches detached with redirected output. Foreground servers and `Start-Process -Wait` block the shell.
-
-## Windows paths
-
-- Settings live in `%APPDATA%\ClipVault\settings.json`, window data in `%APPDATA%\clipvault-ui`. Since 2.1.0, read `%LOCALAPPDATA%\ClipVault\logs\recorder.log` and `%LOCALAPPDATA%\ClipVault\status.json` (PID and recording state, removed on exit).
-- The installed app under `%LOCALAPPDATA%\Programs\ClipVault` may already be recording. The single-instance window and recorder share the name `ClipVault.exe`. Match full paths and PIDs before acting. The packaged recorder is under `resources\bin`, the dev recorder under `bin`. Never stop by name.
-- Look up libobs in the optional `third_party/obs-studio-src` checkout. Packaging uses `ui/build/runtimeManifest.cjs`, `stageRuntime.cjs` and `packageGuard.cjs`. The after-pack dependency probe executes the packaged EXE in Node mode.
+- Run `npm test` before handoff. Iterate with `npm run test:fast`, `npm run lint:changed` or `node scripts/ui-tool.mjs prettier --write <files>`.
+- `npm run check` parallelizes Node tests, lint, renderer/main/preload types and formatting. `npm.cmd run check -- --quick` caches UI checks and can miss cross-file lint errors.
+- Verify backend/packaging changes via `npm run package:dir` (ui/release/win-unpacked). Build installers only for release or installer changes.
+- `npm run doctor:agent` checks shell, processes and configs. Set `CLIPVAULT_FFMPEG` and `CLIPVAULT_ELECTRON` for missing worktree binaries.
+- `npm run status` shows build ages, installed/running paths, recorder state and eight log lines. Skip logs via `node scripts/status.mjs --json --log 0`.
+- `node scripts/wait-for.mjs --file build.log --match done --fail ERROR --timeout 60` scans the last 8 MiB (seconds, exit 124). Combine --recorder, --pid-exit, --port, --gone or --stable.
+- Detach servers and authorized launches with redirected output. `node scripts/run-app.mjs start|status|stop` isolates UI data and clears `ELECTRON_RUN_AS_NODE`. Unset it for manual launches too. Use CDP or foreground input for Chrome_WidgetWin_1.
+- The installed ClipVault.exe under %LOCALAPPDATA%\Programs\ClipVault may be recording. UI and recorder share names. Match full path and PID. Never stop by name (resources\bin packaged, bin dev).
+- Preserve %APPDATA%\ClipVault\settings.json and clips. Window data is in %APPDATA%\clipvault-ui. Since 2.1.0, %LOCALAPPDATA%\ClipVault holds logs\recorder.log and status.json (PID/state until exit).
+- Optional libobs source in third_party/obs-studio-src. Packaging uses ui/build/{runtimeManifest,stageRuntime,packageGuard}.cjs. After-pack probes the packaged EXE in Node mode.

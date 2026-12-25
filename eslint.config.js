@@ -1,30 +1,5 @@
-import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
+// Linting gives the same result from the repo root as from ui/. The rules live
+// in ui/eslint.config.mjs; this file only says that they apply to the ui folder.
+import uiConfig from './ui/eslint.config.mjs'
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
-export default [
-  {
-    ignores: [
-      'node_modules/**',
-      'dist/**',
-      'release/**',
-      'build/**',
-      'ui/node_modules/**',
-      'ui/dist/**',
-      'ui/release/**',
-      '*.config.js',
-      '*.config.ts',
-      'vite.config.ts'
-    ]
-  },
-  {
-    files: ['ui/src/**/*.{ts,tsx}'],
-    ...(await import('./ui/eslint.config.js')).default.find(c => c.files?.[0]?.includes('**/*.{ts,tsx}'))
-  },
-  {
-    files: ['ui/src/**/*.js'],
-    ...(await import('./ui/eslint.config.js')).default.find(c => c.files?.[0]?.includes('**/*.js'))
-  }
-];
+export default uiConfig.map(entry => ({ ...entry, basePath: 'ui' }))

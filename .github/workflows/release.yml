@@ -1,0 +1,161 @@
+name: Release
+
+# Manual dispatch is always a dry run, including on tags. Only a tag push
+# may create a draft. Publishing the draft remains a manual step.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Runs the repository's code and its npm dependencies with a read-only token.
+  build:
+    name: Build installers
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The guardrail tests (part of `npm test` below) check that both
+      # package.json files and CHANGELOG.md agree on this version.
+      - name: Check the version
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release version' }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag '$env:GITHUB_REF_NAME' does not match version '$version' in package.json"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "VERSION=$version"
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      # The root postinstall would run an unlocked `npm install` in ui/.
+      - name: Install root dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: npm ci --no-audit --no-fund
+
+      - name: Verify GCC 16.2.0 and build the recorder
+        run: ./.github/scripts/build-recorder.ps1
+
+      # editorTrimLoop needs Electron on disk before the tests start.
+      - run: node ui/node_modules/electron/install.js
+      - name: npm test
+        run: npm test
+
+      - name: Build the UI
+        run: npm --prefix ui run build
+
+      # One pass for both downloads: the app is packed and checked once, then
+      # wrapped as the installer and as the portable executable.
+      - name: Package the installer and the portable app
+        working-directory: ui
+        run: npx --no-install electron-builder --win nsis portable --x64 --publish never
+
+      - name: Check packaged binaries and runtime dependencies
+        env:
+          CLIPVAULT_PACKAGE_BIN: ui/release/win-unpacked/resources/bin
+          CLIPVAULT_ELECTRON: ${{ github.workspace }}/ui/release/win-unpacked/ClipVault.exe
+        run: node --test scripts/package-guard.test.mjs ui/tests/packagedRuntime.test.cjs
+
+      # The same three files, order and format as the releases published so far.
+      - name: Write SHA256SUMS.txt and the release notes
+        run: |
+          $release = Join-Path $PWD 'ui\release'
+          $names = "ClipVault-Portable-$env:VERSION.exe", "ClipVault-Setup-$env:VERSION.exe", "ClipVault-Setup-$env:VERSION.exe.blockmap"
+          $lines = foreach ($name in $names) {
+            $file = Join-Path $release $name
+            if (!(Test-Path -LiteralPath $file)) { throw "The release file '$file' was not built" }
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant(), $name
+          }
+          [IO.File]::WriteAllText((Join-Path $release 'SHA256SUMS.txt'), (($lines -join "`n") + "`n"))
+
+          $changelog = (Get-Content -Raw CHANGELOG.md) -replace "`r`n", "`n"
+          $section = [regex]::Match($changelog, "(?ms)^## \[$([regex]::Escape($env:VERSION))\][^\n]*\n(.*?)(?=^## \[|\z)")
+          if (!$section.Success) { throw "CHANGELOG.md has no section for $env:VERSION" }
+          [IO.File]::WriteAllText((Join-Path $release 'RELEASE_NOTES.md'), ($section.Groups[1].Value.Trim() + "`n"))
+
+      - name: Upload the release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clipvault-release
+          path: |
+            ui/release/ClipVault-Setup-${{ env.VERSION }}.exe
+            ui/release/ClipVault-Setup-${{ env.VERSION }}.exe.blockmap
+            ui/release/ClipVault-Portable-${{ env.VERSION }}.exe
+            ui/release/SHA256SUMS.txt
+            ui/release/RELEASE_NOTES.md
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  # Holds the only write token. It runs no code from the repository or from
+  # npm: it checks the files against their checksums, records where they were
+  # built, and attaches them to a draft.
+  publish:
+    name: Draft release
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download the release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clipvault-release
+          path: release
+
+      - name: Check the files against SHA256SUMS.txt
+        working-directory: release
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          printf '%s\n' "ClipVault-Portable-$version.exe" "ClipVault-Setup-$version.exe" \
+            "ClipVault-Setup-$version.exe.blockmap" | diff -u - <(cut -c67- SHA256SUMS.txt)
+          sha256sum --check --strict SHA256SUMS.txt
+
+      # Lets anyone confirm a download was built by this workflow from this tag:
+      #   gh attestation verify ClipVault-Setup-<version>.exe --repo <owner>/ClipVault
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: release/SHA256SUMS.txt
+          create-storage-record: false
+
+      - name: Create the draft release
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --draft \
+            --title "ClipVault ${TAG#v}" \
+            --notes-file RELEASE_NOTES.md \
+            "ClipVault-Setup-${TAG#v}.exe" \
+            "ClipVault-Portable-${TAG#v}.exe" \
+            "ClipVault-Setup-${TAG#v}.exe.blockmap" \
+            SHA256SUMS.txt

@@ -332,27 +332,24 @@ function App() {
     []
   )
 
-  // Save metadata and trigger update in Library
-  const handleSaveMetadata = useCallback(async (clipId: string, metadata: ClipMetadata) => {
-    try {
-      await window.electronAPI.saveClipMetadata(clipId, metadata)
-      setSelectedClip(prev =>
-        prev && prev.id === clipId
-          ? {
-              ...prev,
-              metadata: {
-                ...(prev.metadata ?? {}),
-                ...metadata,
-              },
-            }
-          : prev
-      )
-      dispatchHistory({ type: 'SYNC_CLIP_METADATA', clipId, metadata })
-      if (libraryUpdateRef.current) {
-        libraryUpdateRef.current(clipId, metadata)
-      }
-    } catch (error) {
-      console.error('Failed to save metadata:', error)
+  // The editor has written the metadata by the time it calls this (its autosave, or the trim that
+  // just rewrote the file), so only what the window shows is brought up to date here. Writing it
+  // again cost a second file write for every edit.
+  const handleMetadataSaved = useCallback((clipId: string, metadata: ClipMetadata) => {
+    setSelectedClip(prev =>
+      prev && prev.id === clipId
+        ? {
+            ...prev,
+            metadata: {
+              ...(prev.metadata ?? {}),
+              ...metadata,
+            },
+          }
+        : prev
+    )
+    dispatchHistory({ type: 'SYNC_CLIP_METADATA', clipId, metadata })
+    if (libraryUpdateRef.current) {
+      libraryUpdateRef.current(clipId, metadata)
     }
   }, [])
 
@@ -423,7 +420,8 @@ function App() {
             clip={selectedClip}
             metadata={selectedClipMetadata}
             onClose={handleCloseEditor}
-            onSave={handleSaveMetadata}
+            onSave={handleMetadataSaved}
+            skipSeconds={appSettings?.editor?.skip_seconds ?? 5}
             onOpenClip={handleOpenEditor}
             getAdjacentClip={getAdjacentClip}
             exportDefaults={{

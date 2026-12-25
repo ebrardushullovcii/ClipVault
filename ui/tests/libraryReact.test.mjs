@@ -343,6 +343,9 @@ test('Settings defers discovery until switching modes, shows progress and shares
   assert.equal(button('Refresh windows').props.disabled, false)
   assert.equal(button('Scan PC').props.disabled, false)
   assert.deepEqual(calls, ['output', 'input', 'windows', 'apps'])
+  await act(async () => button('Refresh windows').props.onClick())
+  await act(async () => button('Scan PC').props.onClick())
+  assert.deepEqual(calls, ['output', 'input', 'windows', 'apps', 'windows', 'apps'])
 })
 
 const clip = { id: 'game', filename: 'game.mp4', path: 'game.mp4', size: 1000, metadata: null }
@@ -351,13 +354,14 @@ const metadata = { duration: 120, width: 1920, height: 1080, fps: 60, audioTrack
 test('visible cards request metadata immediately without re-queuing the picture when facts arrive', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const picture = Promise.withResolvers()
+  let visibility
   const calls = []
   class IntersectionObserver {
     constructor(callback) {
-      this.callback = callback
+      visibility = isIntersecting => callback([{ isIntersecting }])
     }
     observe() {
-      this.callback([{ isIntersecting: true }])
+      visibility(true)
     }
     disconnect() {}
   }
@@ -378,6 +382,13 @@ test('visible cards request metadata immediately without re-queuing the picture 
     },
   }
   const root = await mount(t, ClipCard, props, { createNodeMock: () => ({}) })
+  // Leaving before the stagger expires must not spend a retry.
+  for (let i = 0; i < 4; i++) {
+    act(() => visibility(false))
+    act(() => t.mock.timers.tick(100))
+    act(() => visibility(true))
+  }
+  assert.deepEqual(calls, [])
   act(() => t.mock.timers.tick(100))
   assert.deepEqual(calls, ['picture', 'metadata'])
   act(() => root.update(React.createElement(ClipCard, { ...props, metadata })))
@@ -446,6 +457,17 @@ async function mountEditor(t, bridge = {}) {
   saves.length = 0
   return { root, saves, clock, document, video, renderCount: () => renders }
 }
+
+test('Editor follows saved skip preferences without rereading settings', async t => {
+  const getSettings = t.mock.fn(async () => ({}))
+  const { root } = await mountEditor(t, { getSettings })
+  assert.ok(root.root.findByProps({ title: 'Forward 5 Seconds' }))
+  const { type, props } = root.root
+  act(() => root.update(React.createElement(type, { ...props, skipSeconds: 9 })))
+  assert.ok(root.root.findByProps({ title: 'Forward 9 Seconds' }))
+  assert.ok(root.root.findByProps({ title: 'Back 9 Seconds' }))
+  assert.equal(getSettings.mock.callCount(), 0)
+})
 
 test('600 playhead moves update the clock without rendering Editor and save the final queued seek', async t => {
   const { root, saves, clock, document, video, renderCount } = await mountEditor(t)
@@ -633,4 +655,28 @@ test('shift selection follows both clip IDs when a new recording arrives first',
     cards().map(card => card.findAllByProps({ title: 'Deselect clip' }).length),
     [0, 1, 1, 0]
   )
+})
+
+test('game picker retries failed and empty reads and shares a successful list across opens', async t => {
+  let calls = 0
+  const { GameTagEditor } = renderer({
+    getGamesDatabase: async () => {
+      calls++
+      if (calls === 1) throw new Error('unavailable')
+      if (calls === 2) return { success: false, data: null }
+      return { success: true, data: { games: calls === 3 ? [] : [{ name: 'Fixture' }] } }
+    },
+  })('components/GameTagEditor.tsx')
+  const picker = isOpen => React.createElement(GameTagEditor, { clip, isOpen, currentGame: null })
+  const root = await mount(t, GameTagEditor, { clip, isOpen: false, currentGame: null })
+  for (let i = 0; i < 5; i++) {
+    await act(async () => root.update(picker(true)))
+    assert.ok(
+      root.root
+        .findAllByType('span')
+        .some(node => node.children.includes(i < 3 ? 'Valorant' : 'Fixture'))
+    )
+    await act(async () => root.update(picker(false)))
+  }
+  assert.equal(calls, 4)
 })

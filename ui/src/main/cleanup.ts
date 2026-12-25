@@ -33,7 +33,9 @@ export async function permanentDelete(filePath: string): Promise<boolean> {
  */
 export async function cleanupOrphanedCache(
   clipsPath: string,
-  thumbnailsPath: string
+  thumbnailsPath: string,
+  prelistedClipFiles?: readonly string[],
+  isQuitting: () => boolean = () => false
 ): Promise<{ deletedCount: number; errors: string[] }> {
   const result = { deletedCount: 0, errors: [] as string[] }
 
@@ -41,19 +43,21 @@ export async function cleanupOrphanedCache(
     // Get list of valid clip IDs from the clips directory
     // Clip IDs are the full filename without .mp4 extension
     // e.g., "VALORANT__2025-10-12__20-52-36.mp4" -> "VALORANT__2025-10-12__20-52-36"
-    const clipFiles = await readdir(clipsPath)
+    const clipFiles = prelistedClipFiles ?? (await readdir(clipsPath))
+    if (isQuitting()) return result
     const validClipIds = new Set(
-      clipFiles.filter(f => f.endsWith('.mp4')).map(f => basename(f, '.mp4')) // Full clip ID = filename without .mp4
+      clipFiles.filter(f => f.endsWith('.mp4')).map(f => basename(f, '.mp4').toLowerCase())
     )
 
     // Clean up orphaned thumbnails
     if (existsSync(thumbnailsPath)) {
       const thumbFiles = await readdir(thumbnailsPath)
       for (const thumbFile of thumbFiles) {
+        if (isQuitting()) return result
         const picture = parsePictureFile(thumbFile)
         if (!picture) continue
 
-        if (!validClipIds.has(picture.clipId)) {
+        if (!validClipIds.has(picture.clipId.toLowerCase())) {
           const thumbPath = join(thumbnailsPath, thumbFile)
           const deleted = await permanentDelete(thumbPath)
           if (deleted) {
@@ -66,17 +70,19 @@ export async function cleanupOrphanedCache(
       }
     }
 
+    if (isQuitting()) return result
     // Clean up orphaned audio cache
     const audioCachePath = join(thumbnailsPath, 'audio')
     if (existsSync(audioCachePath)) {
       const audioFiles = await readdir(audioCachePath)
       for (const audioFile of audioFiles) {
+        if (isQuitting()) return result
         if (!audioFile.endsWith('.m4a')) continue
 
         // Extract clip ID from filename like "{clipId}_track1.m4a" .. "{clipId}_track6.m4a"
         // The clip ID contains multiple underscores, so we need to remove only the last part
         const clipId = audioFile.replace(/_track[1-6]\.m4a$/, '')
-        if (!validClipIds.has(clipId)) {
+        if (!validClipIds.has(clipId.toLowerCase())) {
           const audioPath = join(audioCachePath, audioFile)
           const deleted = await permanentDelete(audioPath)
           if (deleted) {

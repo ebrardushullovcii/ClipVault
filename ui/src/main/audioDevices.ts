@@ -6,20 +6,17 @@ interface AudioDevice {
 }
 
 // One backend call lists inputs and outputs together. Share it even when both
-// requests arrive before the process exits, but allow a retry on failure.
+// requests arrive before the process exits. The next scan must see hot-plugged devices.
 export function audioDeviceReader(enumerate: () => Promise<string>) {
   let pending: Promise<AudioDevice[]> | undefined
-  let cache: { devices: AudioDevice[]; expires: number } | undefined
 
   async function read() {
-    if (cache && Date.now() < cache.expires) return cache.devices
     if (pending) return pending
     pending = enumerate()
       .then(stdout => {
         const devices: unknown = JSON.parse(stdout)
         if (!Array.isArray(devices)) throw new Error('Invalid audio device list')
-        cache = { devices, expires: Date.now() + 2000 }
-        return cache.devices
+        return devices
       })
       .finally(() => {
         pending = undefined

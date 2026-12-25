@@ -386,7 +386,7 @@ test('visible cards request metadata immediately without re-queuing the picture 
   await act(async () => picture.resolve('game.jpg'))
 })
 
-test('600 playhead moves update the clock without rendering Editor and save the final queued seek', async t => {
+async function mountEditor(t, bridge = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const events = () => ({
     addEventListener(name, fn) {
@@ -420,6 +420,7 @@ test('600 playhead moves update the clock without rendering Editor and save the 
       },
       cancelAudioExtraction: async () => {},
       getVideoMetadata: async () => metadata,
+      ...bridge,
     },
     { document }
   )('components/Editor/Editor.tsx')
@@ -443,17 +444,22 @@ test('600 playhead moves update the clock without rendering Editor and save the 
   act(() => video.onloadedmetadata())
   await act(async () => t.mock.timers.tick(650))
   saves.length = 0
+  return { root, saves, clock, document, video, renderCount: () => renders }
+}
+
+test('600 playhead moves update the clock without rendering Editor and save the final queued seek', async t => {
+  const { root, saves, clock, document, video, renderCount } = await mountEditor(t)
   const head = root.root.findByProps({
     className: 'absolute inset-y-0 w-0.5 cursor-ew-resize bg-white',
   })
   act(() => head.props.onMouseDown({ stopPropagation() {} }))
-  const before = renders
+  const before = renderCount()
   for (let i = 1; i <= 600; i++) {
     video.seeking = i % 5 !== 1
     act(() => document.onmousemove({ clientX: 100 + i }))
     if (i % 5 === 0 && i !== 600) act(() => video.onseeked())
   }
-  assert.equal(renders, before)
+  assert.equal(renderCount(), before)
   assert.equal(clock.textContent, '1:45.00')
   act(() => document.onmouseup())
   video.seeking = false
@@ -512,4 +518,119 @@ test('saved window and per-app preferences start discovery on open', async t => 
   })('components/Settings/Settings.tsx')
   await mount(t, Settings)
   assert.deepEqual(calls, ['windows', 'apps'])
+})
+
+test('Editor displays only its own export progress and releases the listener', async t => {
+  const listeners = new Map()
+  const job = Promise.withResolvers()
+  let filename
+  const { root } = await mountEditor(t, {
+    on(name, fn) {
+      listeners.set(name, fn)
+      return () => listeners.delete(name)
+    },
+    editor: {
+      loadState: async () => null,
+      exportClip(params) {
+        filename = params.exportFilename
+        return job.promise
+      },
+    },
+  })
+  const button = root.root.findAllByType('button').find(node => node.children.includes('Export'))
+  let pending
+  act(() => {
+    pending = button.props.onClick()
+  })
+  assert.match(filename, /\.mp4$/)
+  const report = listeners.get('export:progress')
+  act(() => report({ exportFilename: filename, percent: 44 }))
+  act(() => report({ exportFilename: 'other.mp4', percent: 12 }))
+  assert.ok(button.children.includes('Exporting... 44%'))
+  assert.ok(root.root.findAll(node => node.props.style?.width === '44%').length)
+  await act(async () => {
+    job.resolve({ success: true })
+    await pending
+  })
+  act(() => root.unmount())
+  assert.equal(listeners.size, 0)
+})
+
+test('startup commits independently, preserving pending edits, Reset and failed toggles', async t => {
+  const saved = Promise.withResolvers()
+  const { Settings } = renderer({
+    getSettings: async () => ({ ...defaults, ui: { start_with_windows: false } }),
+    getMonitors: async () => [],
+    getGpuVendors: async () => [],
+    getAudioDevices: async () => [],
+    setStartup: enabled => (enabled ? saved.promise : Promise.resolve({ success: false })),
+  })('components/Settings/Settings.tsx')
+  const root = await mount(t, Settings)
+  const toggle = () => root.root.findByProps({ 'aria-label': 'Start with Windows' })
+  const button = label =>
+    root.root.findAllByType('button').find(node => node.children.includes(label))
+  const dirty = () =>
+    root.root.findAllByType('span').some(node => node.children.includes('Unsaved changes'))
+  let pending
+  act(() => {
+    pending = toggle().props.onClick()
+  })
+  act(() =>
+    root.root.findByProps({ id: 'capture-target' }).props.onChange({ target: { value: 'game' } })
+  )
+  assert.equal(button('Save Changes').props.disabled, true)
+  await act(async () => {
+    saved.resolve({ success: true })
+    await pending
+  })
+  assert.equal(dirty(), true)
+  act(() => button('Reset').props.onClick())
+  assert.equal(toggle().props['aria-checked'], true)
+  assert.equal(dirty(), false)
+  await act(async () => toggle().props.onClick())
+  assert.equal(toggle().props['aria-checked'], true)
+  assert.equal(dirty(), false)
+})
+
+test('shift selection follows both clip IDs when a new recording arrives first', async t => {
+  const listeners = new Map()
+  const library = [3, 2, 1].map(day => ({
+    ...clip,
+    id: String(day),
+    filename: day + '.mp4',
+    path: day + '.mp4',
+    createdAt: new Date(day * 86400000).toISOString(),
+    modifiedAt: new Date(day * 86400000).toISOString(),
+  }))
+  const load = renderer(
+    {
+      getClipsList: async () => library,
+      getExistingThumbnails: async () => ({}),
+      getClip: () => new Promise(() => {}),
+      on(name, fn) {
+        listeners.set(name, fn)
+        return () => listeners.delete(name)
+      },
+    },
+    {
+      localStorage: { getItem: () => null, setItem() {} },
+      document: { addEventListener() {}, removeEventListener() {} },
+    }
+  )
+  const { Library } = load('components/Library/Library.tsx')
+  const root = await mount(t, Library)
+  const cards = () => root.root.findAll(node => node.props.className?.startsWith?.('card group'))
+  const click = (i, shiftKey) =>
+    act(() =>
+      cards()
+        [i].findByProps({ title: 'Select clip' })
+        .props.onClick({ stopPropagation() {}, shiftKey })
+    )
+  click(0, false)
+  act(() => listeners.get('clips:new')({ filename: 'new.mp4', path: 'new.mp4' }))
+  click(2, true)
+  assert.deepEqual(
+    cards().map(card => card.findAllByProps({ title: 'Deselect clip' }).length),
+    [0, 1, 1, 0]
+  )
 })

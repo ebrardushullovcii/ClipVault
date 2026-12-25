@@ -2,7 +2,6 @@ import { contextBridge, ipcRenderer, IpcRendererEvent } from 'electron'
 import type {
   AppSettings,
   ClipMetadata,
-  EditorState,
   ElectronAPI,
   ExportParams,
   TrimInPlaceParams,
@@ -30,7 +29,6 @@ const electronAPI: ElectronAPI = {
   getClip: (clipId: string) => ipcRenderer.invoke('clips:get', clipId),
   saveClipMetadata: (clipId: string, metadata: ClipMetadata) =>
     ipcRenderer.invoke('clips:saveMetadata', clipId, metadata),
-  getClipMetadata: (clipId: string) => ipcRenderer.invoke('clips:getMetadata', clipId),
   deleteClip: (clipId: string) => ipcRenderer.invoke('clips:delete', clipId),
   generateThumbnail: (
     clipId: string,
@@ -57,38 +55,11 @@ const electronAPI: ElectronAPI = {
   // Export preview
   showExportPreview: (filePath: string) => ipcRenderer.invoke('export:showPreview', filePath),
 
-  // External links
-  openExternal: (url: string) => ipcRenderer.invoke('system:openExternal', url),
-
-  // Social sharing integrations
-  social: {
-    testDiscordWebhook: (webhookUrl: string) =>
-      ipcRenderer.invoke('social:discord:testWebhook', webhookUrl),
-    youtubeGetProviderInfo: () => ipcRenderer.invoke('social:youtube:getProviderInfo'),
-    youtubeStartDeviceAuth: (params: {
-      mode?: 'managed' | 'custom'
-      clientId?: string
-      clientSecret?: string
-    }) => ipcRenderer.invoke('social:youtube:startDeviceAuth', params),
-    youtubePollDeviceAuth: (params: { deviceCode: string }) =>
-      ipcRenderer.invoke('social:youtube:pollDeviceAuth', params),
-    youtubeDisconnect: () => ipcRenderer.invoke('social:youtube:disconnect'),
-  },
-
-  // Cleanup - permanent deletion of cache files (bypasses recycle bin)
-  cleanupOrphanedCache: () => ipcRenderer.invoke('cleanup:orphans'),
-  getCacheStats: () => ipcRenderer.invoke('cleanup:stats'),
-
   // System
   openClipsFolder: () => ipcRenderer.invoke('system:openFolder'),
 
-  // Dialogs
-  showSaveDialog: (options: Electron.SaveDialogOptions) =>
-    ipcRenderer.invoke('dialog:save', options),
-
   // Dialog API
   dialog: {
-    save: (options: Electron.SaveDialogOptions) => ipcRenderer.invoke('dialog:save', options),
     openFolder: () => ipcRenderer.invoke('dialog:openFolder'),
     openExecutable: () => ipcRenderer.invoke('dialog:openExecutable'),
   },
@@ -96,8 +67,6 @@ const electronAPI: ElectronAPI = {
   editor: {
     exportClip: (params: ExportParams) => ipcRenderer.invoke('editor:exportClip', params),
     trimInPlace: (params: TrimInPlaceParams) => ipcRenderer.invoke('editor:trimInPlace', params),
-    saveState: (clipId: string, state: EditorState) =>
-      ipcRenderer.invoke('editor:saveState', clipId, state),
     loadState: (clipId: string) => ipcRenderer.invoke('editor:loadState', clipId),
   },
 

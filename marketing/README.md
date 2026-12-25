@@ -1,6 +1,6 @@
 # Marketing media
 
-Product videos and landing page concepts built from the real app. Generated media lives in `.out/`,
+Product videos and the landing page built from the real app. Generated media lives in `.out/`,
 `video/public/`, `video/out/` (all gitignored); `sites/assets/` holds the web-sized copies the pages use.
 
 ## Refresh the Ribbon artwork
@@ -15,7 +15,7 @@ The live launch film uses `riff-final-mashup`, the hero uses `final-hero`, and t
    repacks `app.asar` from the current `ui/dist`, and swaps `bin/ClipVault.exe` for a stub that never records
    (`capture/fake-backend`, compile with the .NET Framework `csc.exe`). The driver launches it with its own
    `--user-data-dir` and `APPDATA`, so it never touches the installed ClipVault or its settings.
-2. **Library** (`capture/seed-library.mjs`): copies a curated set of real clips from `D:\Clips\ClipVault`
+2. **Library** (`capture/seed-library.mjs`): copies a curated set of real clips from `~/Videos/ClipVault`
    (override with `CLIPVAULT_SOURCE`) into `.out/clips` with current naming, dates and metadata.
    One clip is held in `.out/staging` and moved in during capture to show a clip arriving after F9.
 3. **Screenshots** (`capture/session.mjs`): `node session.mjs shots wide,compact` runs `shots.mjs` against the
@@ -28,9 +28,8 @@ The live launch film uses `riff-final-mashup`, the hero uses `final-hero`, and t
    `src/motion/` (launch-film, exploded, vertical 9:16, bento-wide/square, 60 fps; UI pieces recreated in `ui.tsx`).
    Output is CRF 20 in `video/out/full`, plus web versions and posters in `video/out/web`
    (`CONCURRENCY=6` speeds renders up).
-5. **Landing pages** (`sites/`): `python build-assets.py` makes WebP screenshots, gameplay frames, loops and copies
-   the web videos into `sites/assets`. Each concept is a static folder (`01-…` to `10-…`); `BRIEF.md` is the fact
-   sheet and rules they follow; `node shoot.mjs <folder>` screenshots a page at desktop and phone widths.
+5. **Landing page** (`sites/`): `08-thread` is the live static site. Run `node shoot.mjs 08-thread`
+   for desktop and phone screenshots. Shared media stays in `sites/assets/`.
 6. **Deploy**: the live site is the #clips concept on Netlify project `getclipvault` (team `ebrardushullovcii`).
    The repo-root `netlify.toml` has Netlify run `sites/build-deploy.py`, which writes a standalone copy (only the
    assets the page uses, plus social preview tags) to `sites/dist` and publishes it. Every push to master rebuilds

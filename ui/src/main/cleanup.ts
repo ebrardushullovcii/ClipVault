@@ -3,7 +3,7 @@
  * Handles permanent deletion (bypassing recycle bin) and cache management
  */
 
-import { unlink, readdir, stat } from 'fs/promises'
+import { unlink, readdir } from 'fs/promises'
 import { existsSync } from 'fs'
 import { join, basename } from 'path'
 import { parsePictureFile } from './clipCut'
@@ -23,39 +23,6 @@ export async function permanentDelete(filePath: string): Promise<boolean> {
     return true
   } catch (error) {
     console.error(`[Cleanup] Failed to delete ${filePath}:`, error)
-    return false
-  }
-}
-
-/**
- * Delete all cache files associated with a clip
- * - Thumbnail (.jpg)
- * - Audio tracks (.m4a)
- */
-export async function deleteClipCache(clipId: string, thumbnailsPath: string): Promise<boolean> {
-  let success = true
-
-  try {
-    // Delete thumbnail
-    const thumbnailPath = join(thumbnailsPath, `${clipId}.jpg`)
-    if (existsSync(thumbnailPath)) {
-      const thumbDeleted = await permanentDelete(thumbnailPath)
-      if (!thumbDeleted) success = false
-    }
-
-    // Delete audio cache files (tracks 1..6)
-    const audioCachePath = join(thumbnailsPath, 'audio')
-    for (let track = 1; track <= 6; track += 1) {
-      const trackPath = join(audioCachePath, `${clipId}_track${track}.m4a`)
-      if (existsSync(trackPath)) {
-        const deleted = await permanentDelete(trackPath)
-        if (!deleted) success = false
-      }
-    }
-
-    return success
-  } catch (error) {
-    console.error(`[Cleanup] Error deleting cache for clip ${clipId}:`, error)
     return false
   }
 }
@@ -130,69 +97,4 @@ export async function cleanupOrphanedCache(
     result.errors.push(errorMsg)
     return result
   }
-}
-
-/**
- * Get cache storage statistics
- */
-export async function getCacheStats(thumbnailsPath: string): Promise<{
-  thumbnailCount: number
-  thumbnailSize: number
-  audioCount: number
-  audioSize: number
-  totalSize: number
-}> {
-  const stats = {
-    thumbnailCount: 0,
-    thumbnailSize: 0,
-    audioCount: 0,
-    audioSize: 0,
-    totalSize: 0,
-  }
-
-  try {
-    // Calculate thumbnails
-    if (existsSync(thumbnailsPath)) {
-      const thumbFiles = await readdir(thumbnailsPath)
-      for (const file of thumbFiles) {
-        if (file.endsWith('.jpg')) {
-          const filePath = join(thumbnailsPath, file)
-          const fileStat = await stat(filePath)
-          stats.thumbnailCount++
-          stats.thumbnailSize += fileStat.size
-        }
-      }
-    }
-
-    // Calculate audio cache
-    const audioCachePath = join(thumbnailsPath, 'audio')
-    if (existsSync(audioCachePath)) {
-      const audioFiles = await readdir(audioCachePath)
-      for (const file of audioFiles) {
-        if (file.endsWith('.m4a')) {
-          const filePath = join(audioCachePath, file)
-          const fileStat = await stat(filePath)
-          stats.audioCount++
-          stats.audioSize += fileStat.size
-        }
-      }
-    }
-
-    stats.totalSize = stats.thumbnailSize + stats.audioSize
-    return stats
-  } catch (error) {
-    console.error('[Cleanup] Error getting cache stats:', error)
-    return stats
-  }
-}
-
-/**
- * Format bytes to human readable string
- */
-export function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B'
-  const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`
 }

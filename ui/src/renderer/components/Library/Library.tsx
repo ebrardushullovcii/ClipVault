@@ -39,6 +39,20 @@ import type {
   ExportDefaults,
 } from '../../types/electron'
 
+function fallbackMetadata(clip: ClipInfo): VideoMetadata {
+  return {
+    duration: 0,
+    width: 0,
+    height: 0,
+    fps: 0,
+    bitrate: 0,
+    size: clip.size,
+    format: '',
+    videoCodec: '',
+    audioTracks: 0,
+  }
+}
+
 export interface LibraryProps {
   onOpenEditor: (clip: ClipInfo, metadata: VideoMetadata) => void
   onRegisterUpdate:
@@ -210,7 +224,7 @@ export const Library: React.FC<LibraryProps> = ({
   const bulkExportAbortRef = useRef(false)
   const hoverPreviewTimerRef = useRef<NodeJS.Timeout | null>(null)
   const pendingHoverPreviewClipIdRef = useRef<string | null>(null)
-  const lastSelectedIndexRef = useRef<number | null>(null)
+  const lastSelectedIdRef = useRef<string | null>(null)
   const bulkMessageTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const rowResizeObserversRef = useRef<Map<number, ResizeObserver>>(new Map())
   const rowNodesRef = useRef<Map<number, HTMLDivElement>>(new Map())
@@ -248,25 +262,6 @@ export const Library: React.FC<LibraryProps> = ({
 
   const { thumbnails, generateThumbnail } = useThumbnails()
   const { metadata, fetchMetadata, seedMetadata } = useVideoMetadata()
-
-  const getClipMetadataOrFallback = useCallback(
-    (clip: ClipInfo): VideoMetadata => {
-      return (
-        metadata[clip.id] || {
-          duration: 0,
-          width: 0,
-          height: 0,
-          fps: 0,
-          bitrate: 0,
-          size: clip.size,
-          format: '',
-          videoCodec: '',
-          audioTracks: 0,
-        }
-      )
-    },
-    [metadata]
-  )
 
   const { beginDelete, finishDelete } = useClipEvents(setClips, generateThumbnail, fetchMetadata)
   const selectedClips = useMemo(
@@ -616,14 +611,14 @@ export const Library: React.FC<LibraryProps> = ({
       const adjacentClip = filteredAndSortedClips[adjacentIndex]
       return {
         clip: adjacentClip,
-        metadata: getClipMetadataOrFallback(adjacentClip),
+        metadata: metadata[adjacentClip.id] ?? fallbackMetadata(adjacentClip),
       }
     })
-  }, [filteredAndSortedClips, getClipMetadataOrFallback, onRegisterNavigation])
+  }, [filteredAndSortedClips, metadata, onRegisterNavigation])
 
   const clearSelection = useCallback(() => {
     setSelectedClipIds(new Set())
-    lastSelectedIndexRef.current = null
+    lastSelectedIdRef.current = null
   }, [])
 
   const selectAllVisible = useCallback(() => {
@@ -631,7 +626,7 @@ export const Library: React.FC<LibraryProps> = ({
       return
     }
     setSelectedClipIds(new Set(filteredAndSortedClips.map(clip => clip.id)))
-    lastSelectedIndexRef.current = filteredAndSortedClips.length - 1
+    lastSelectedIdRef.current = filteredAndSortedClips[filteredAndSortedClips.length - 1].id
   }, [filteredAndSortedClips])
 
   const applySelection = useCallback(
@@ -640,14 +635,18 @@ export const Library: React.FC<LibraryProps> = ({
       index: number,
       options: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; forceToggle?: boolean }
     ) => {
+      // Resolve the anchor before scheduling the update. Incoming clips can move both ends.
+      const anchor = options.shiftKey
+        ? filteredAndSortedClips.findIndex(clip => clip.id === lastSelectedIdRef.current)
+        : -1
       setSelectedClipIds(prev => {
         const next = new Set(prev)
         const hasModifier = options.ctrlKey || options.metaKey
         const hasExisting = next.size > 0
 
-        if (options.shiftKey && lastSelectedIndexRef.current !== null) {
-          const start = Math.min(lastSelectedIndexRef.current, index)
-          const end = Math.max(lastSelectedIndexRef.current, index)
+        if (anchor >= 0) {
+          const start = Math.min(anchor, index)
+          const end = Math.max(anchor, index)
           const rangeIds = filteredAndSortedClips.slice(start, end + 1).map(clip => clip.id)
           if (!hasModifier) {
             next.clear()
@@ -667,7 +666,7 @@ export const Library: React.FC<LibraryProps> = ({
         return next
       })
 
-      lastSelectedIndexRef.current = index
+      lastSelectedIdRef.current = clipId
     },
     [filteredAndSortedClips]
   )
@@ -686,21 +685,11 @@ export const Library: React.FC<LibraryProps> = ({
         return
       }
 
-      const resolvedMetadata =
-        metadata[clip.id] ||
-        (await fetchMetadata(clip.id, clip.path)) ||
-        getClipMetadataOrFallback(clip)
+      // fetchMetadata reads the live cache first. Keep the callback stable across cache batches.
+      const resolvedMetadata = (await fetchMetadata(clip.id, clip.path)) ?? fallbackMetadata(clip)
       onOpenEditor(clip, resolvedMetadata)
     },
-    [
-      applySelection,
-      fetchMetadata,
-      getClipMetadataOrFallback,
-      metadata,
-      onOpenEditor,
-      selectionActive,
-      stopHoverPreview,
-    ]
+    [applySelection, fetchMetadata, onOpenEditor, selectionActive, stopHoverPreview]
   )
 
   const handleToggleSelect = useCallback(

@@ -63,7 +63,7 @@ export function readRecorderStatus(): RecorderStatus {
   }
 }
 
-export function watchRecorderStatus(onChange: (status: RecorderStatus) => void): void {
+export function watchRecorderStatus(onChange: (status: RecorderStatus) => void): () => void {
   let shown = ''
   const check = () => {
     const status = readRecorderStatus()
@@ -72,11 +72,25 @@ export function watchRecorderStatus(onChange: (status: RecorderStatus) => void):
     shown = text
     onChange(status)
   }
-  mkdirSync(statusDir, { recursive: true })
-  watch(statusDir, () => setTimeout(check, 100)).on('error', error =>
-    console.warn('Cannot follow the recorder status:', error)
-  )
-  setInterval(check, 5000).unref() // Notices a recorder that died without a word.
+  let pending: NodeJS.Timeout | undefined
+  let watcher: ReturnType<typeof watch> | undefined
+  const warn = (error: unknown) => console.warn('Cannot follow the recorder status:', error)
+  try {
+    mkdirSync(statusDir, { recursive: true })
+    watcher = watch(statusDir, () => {
+      clearTimeout(pending)
+      pending = setTimeout(check, 100)
+    }).on('error', warn)
+  } catch (error) {
+    warn(error)
+  }
+  // Retain polling if watching fails or the recorder dies without updating the file.
+  const poll = setInterval(check, 5000).unref()
+  return () => {
+    watcher?.close()
+    clearTimeout(pending)
+    clearInterval(poll)
+  }
 }
 
 // ---- Start with Windows

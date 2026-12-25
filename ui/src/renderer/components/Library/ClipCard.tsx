@@ -23,7 +23,6 @@ interface ClipCardProps {
     cutMs: number
   ) => Promise<string | undefined>
   onFetchMetadata: (clipId: string, videoPath: string) => Promise<VideoMetadata | undefined>
-  onOpenEditor?: (clip: ClipInfo, metadata: VideoMetadata) => void
   onCardClick?: (clip: ClipInfo, index: number, event: React.MouseEvent<HTMLDivElement>) => void
   onToggleSelect?: (
     clip: ClipInfo,
@@ -58,7 +57,6 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
     showSelection = false,
     onGenerateThumbnail,
     onFetchMetadata,
-    onOpenEditor,
     onCardClick,
     onToggleSelect,
     onEditGame,
@@ -206,25 +204,7 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
     }, [isPreviewActive, previewUrl])
 
     const handleClick = (event: React.MouseEvent<HTMLDivElement>) => {
-      if (onCardClick) {
-        onCardClick(clip, clipIndex ?? 0, event)
-        return
-      }
-      if (onOpenEditor) {
-        // Allow clicking even without full metadata - Editor will load it
-        const fallbackMetadata: VideoMetadata = metadata || {
-          duration: 0,
-          width: 0,
-          height: 0,
-          fps: 0,
-          bitrate: 0,
-          size: clip.size,
-          format: '',
-          videoCodec: '',
-          audioTracks: 0,
-        }
-        onOpenEditor(clip, fallbackMetadata)
-      }
+      onCardClick?.(clip, clipIndex ?? 0, event)
     }
 
     const handleToggleSelect = (event: React.MouseEvent<HTMLButtonElement>) => {
@@ -448,6 +428,13 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
   (prevProps, nextProps) => {
     // Custom comparison for memo - only re-render if these change
     return (
+      prevProps.clipIndex === nextProps.clipIndex &&
+      prevProps.onCardClick === nextProps.onCardClick &&
+      prevProps.onToggleSelect === nextProps.onToggleSelect &&
+      prevProps.onEditGame === nextProps.onEditGame &&
+      prevProps.onFetchMetadata === nextProps.onFetchMetadata &&
+      prevProps.onGenerateThumbnail === nextProps.onGenerateThumbnail &&
+      prevProps.clip.path === nextProps.clip.path &&
       prevProps.clip.id === nextProps.clip.id &&
       prevProps.clip.size === nextProps.clip.size &&
       prevProps.clip.modifiedAt === nextProps.clip.modifiedAt &&
@@ -458,8 +445,8 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
       prevProps.clip.metadata?.trim?.end === nextProps.clip.metadata?.trim?.end &&
       prevProps.previewSrc === nextProps.previewSrc &&
       prevProps.isPreviewActive === nextProps.isPreviewActive &&
-      Boolean(prevProps.onPreviewStart) === Boolean(nextProps.onPreviewStart) &&
-      Boolean(prevProps.onPreviewStop) === Boolean(nextProps.onPreviewStop) &&
+      prevProps.onPreviewStart === nextProps.onPreviewStart &&
+      prevProps.onPreviewStop === nextProps.onPreviewStop &&
       prevProps.isSelected === nextProps.isSelected &&
       prevProps.showSelection === nextProps.showSelection &&
       prevProps.metadata?.duration === nextProps.metadata?.duration &&

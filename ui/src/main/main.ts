@@ -9,7 +9,7 @@ import {
   nativeImage,
   Rectangle,
   screen,
-  safeStorage,
+  clipboard,
 } from 'electron'
 import { dirname, join, basename, resolve, relative, isAbsolute } from 'path'
 import { pathToFileURL } from 'url'
@@ -18,19 +18,20 @@ import {
   writeFile,
   readdir,
   stat,
+  lstat,
+  appendFile,
   realpath as fsRealpath,
   mkdir,
   unlink as fsUnlinkAsync,
   rename,
   copyFile,
 } from 'fs/promises'
-import { existsSync, readFileSync, createWriteStream, createReadStream } from 'fs'
-import { request as httpsRequest } from 'https'
+import { existsSync, readFileSync, appendFileSync } from 'fs'
 import ffmpeg from 'fluent-ffmpeg'
 import { execFile, type ChildProcess } from 'child_process'
 import { constants as osConstants, cpus, setPriority } from 'os'
 import { promisify } from 'util'
-import { cleanupOrphanedCache, getCacheStats, formatBytes } from './cleanup'
+import { cleanupOrphanedCache } from './cleanup'
 import { parsePictureFile, pictureCutMs, pictureFile } from './clipCut'
 import {
   createExportRunner,
@@ -43,6 +44,8 @@ import {
 } from './exportEncoders'
 import { exportPreviewTemplate } from './exportPreviewTemplate'
 import {
+  exportPercent,
+  exportVideoFilters,
   isAtFloor,
   longestDuration,
   planBitrate,
@@ -74,16 +77,10 @@ function logThumbnail(message: string): void {
   const timestamp = new Date().toISOString()
   const logLine = `[${timestamp}] ${message}\n`
   console.log('[Thumbnail]', message)
-  try {
-    const logStream = createWriteStream(thumbnailLogPath, { flags: 'a' })
-    logStream.write(logLine)
-    logStream.end()
-  } catch {
-    // Ignore log errors
-  }
+  void appendFile(thumbnailLogPath, logLine).catch(error =>
+    console.warn('Could not append thumbnail log:', error)
+  )
 }
-
-logThumbnail('ClipVault started - Thumbnail Worker Manager initialized')
 
 // Get the directory containing the main script
 const appPath = process.argv[1] || process.cwd()
@@ -130,9 +127,20 @@ function resolveWindowIcon(): Electron.NativeImage | undefined {
   return icon
 }
 
-// Handle uncaught errors to prevent crashes
+// Electron installs its own exception handler. Never continue a damaged main process.
 process.on('uncaughtException', error => {
-  console.error('Uncaught Exception:', error)
+  console.error('Fatal error in ClipVault UI:', error)
+  try {
+    // Packaged windows may have no console. Flush the diagnostic before exiting.
+    appendFileSync(
+      join(app.getPath('userData'), 'fatal.log'),
+      new Date().toISOString() + ' ' + (error?.stack ?? String(error)) + '\n'
+    )
+  } catch (logError) {
+    console.error('Could not log fatal error:', logError)
+  } finally {
+    app.exit(1)
+  }
 })
 
 process.on('unhandledRejection', (reason, promise) => {
@@ -141,6 +149,11 @@ process.on('unhandledRejection', (reason, promise) => {
 
 // Keep references to prevent garbage collection
 let mainWindow: BrowserWindow | null = null
+function sendToMain(channel: string, data: unknown) {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send(channel, data)
+  }
+}
 let isQuitting = false
 let suppressFileWatcher = false
 
@@ -150,6 +163,14 @@ let runningRequests = 0
 const registerHandler = ipcMain.handle.bind(ipcMain)
 ipcMain.handle = (channel, listener) =>
   registerHandler(channel, async (event, ...args) => {
+    if (
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      event.sender !== mainWindow.webContents ||
+      event.senderFrame !== event.sender.mainFrame
+    ) {
+      throw new Error('Rejected IPC from an unexpected frame.')
+    }
     runningRequests += 1
     try {
       return await listener(event, ...args)
@@ -456,11 +477,17 @@ protocol.registerSchemesAsPrivileged([
     privileges: {
       secure: true,
       supportFetchAPI: true,
-      bypassCSP: true,
       corsEnabled: true,
     },
   },
 ])
+
+function restrictNavigation(window: BrowserWindow) {
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.on('will-navigate', event => event.preventDefault())
+  window.webContents.on('will-redirect', event => event.preventDefault())
+  window.webContents.on('will-attach-webview', event => event.preventDefault())
+}
 
 async function createWindow() {
   console.log('Creating main window...')
@@ -493,7 +520,9 @@ async function createWindow() {
           : join(process.resourcesPath, 'app.asar', 'dist', 'preload', 'index.js'),
         contextIsolation: true,
         nodeIntegration: false,
-        sandbox: false,
+        sandbox: true,
+        // Editor and hover previews seek directly in file:// MP4s, including from localhost.
+        // Keep this until the custom protocol supports seeking recordings with a trailing index.
         webSecurity: false,
       },
       titleBarStyle: process.platform === 'win32' ? 'hidden' : 'hiddenInset',
@@ -511,7 +540,7 @@ async function createWindow() {
   } finally {
     isWindowComing = false
   }
-  console.log('Main window created, loading content...')
+  restrictNavigation(mainWindow)
 
   if (savedWindowState?.isMaximized) {
     mainWindow.maximize()
@@ -521,24 +550,6 @@ async function createWindow() {
   mainWindow.on('move', scheduleWindowStateSave)
   mainWindow.on('maximize', scheduleWindowStateSave)
   mainWindow.on('unmaximize', scheduleWindowStateSave)
-
-  // Load the app
-  try {
-    if (isDev) {
-      await mainWindow.loadURL('http://localhost:5173')
-      console.log('Loaded dev URL, opening devtools...')
-      mainWindow.webContents.openDevTools()
-    } else {
-      await mainWindow.loadFile(
-        isDev
-          ? join(appDir, '..', 'renderer', 'index.html')
-          : join(process.resourcesPath, 'app.asar', 'dist', 'renderer', 'index.html')
-      )
-      console.log('Loaded production HTML file')
-    }
-  } catch (error) {
-    console.error('Error loading window content:', error)
-  }
 
   // Remove default menu bar
   Menu.setApplicationMenu(null)
@@ -553,20 +564,8 @@ async function createWindow() {
 
   mainWindow.once('ready-to-show', () => {
     setTimeout(() => gpuMode.settle(true), STABLE_AFTER_MS)
-    console.log('Window ready to show, showing now...')
-    mainWindow?.show()
-    mainWindow?.focus()
-    void maybeWarnAboutUnpackedBuild()
+    if (mainWindow?.isVisible()) void maybeWarnAboutUnpackedBuild()
   })
-
-  // Fallback: Show window after 2 seconds even if ready-to-show doesn't fire
-  setTimeout(() => {
-    if (mainWindow && !mainWindow.isVisible()) {
-      console.log('Fallback: forcing window to show after timeout')
-      mainWindow.show()
-      mainWindow.focus()
-    }
-  }, 2000)
 
   mainWindow.on('close', event => {
     if (isQuitting) return
@@ -591,6 +590,22 @@ async function createWindow() {
       event.preventDefault()
     }
   })
+
+  // Load the app
+  try {
+    if (isDev) {
+      await mainWindow.loadURL('http://localhost:5173')
+      console.log('Loaded dev URL, opening devtools...')
+      mainWindow.webContents.openDevTools()
+    } else {
+      await mainWindow.loadFile(
+        join(process.resourcesPath, 'app.asar', 'dist', 'renderer', 'index.html')
+      )
+      console.log('Loaded production HTML file')
+    }
+  } catch (error) {
+    console.error('Error loading window content:', error)
+  }
 }
 
 async function maybeWarnAboutUnpackedBuild() {
@@ -730,32 +745,12 @@ const defaultSettings = {
     backend_mode: 'tray',
     single_instance: true,
   },
-  social: {
-    discord: {
-      webhook_url: '',
-      default_message_template: 'New clip from ClipVault: {clip_name}',
-    },
-    youtube: {
-      auth_mode: 'managed' as 'managed' | 'custom',
-      client_id: '',
-      client_secret: '',
-      refresh_token: '',
-      access_token: '',
-      token_expiry: 0,
-      channel_id: '',
-      channel_title: '',
-      default_privacy: 'unlisted',
-      default_title_template: '{clip_name}',
-      default_description: 'Shared from ClipVault',
-      default_tags: [] as string[],
-    },
-  },
 }
 
 const normalizeSettings = (raw: unknown, fileExists: boolean) => {
-  const base = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
-  const socialBase =
-    base.social && typeof base.social === 'object' ? (base.social as Record<string, unknown>) : {}
+  const base: Record<string, unknown> = raw && typeof raw === 'object' ? { ...raw } : {}
+  // Older settings may contain credentials. Never bridge them in either direction.
+  delete base.social
   const merged = {
     ...defaultSettings,
     ...base,
@@ -790,18 +785,6 @@ const normalizeSettings = (raw: unknown, fileExists: boolean) => {
     launcher: {
       ...defaultSettings.launcher,
       ...(base.launcher && typeof base.launcher === 'object' ? base.launcher : {}),
-    },
-    social: {
-      ...defaultSettings.social,
-      ...socialBase,
-      discord: {
-        ...defaultSettings.social.discord,
-        ...(socialBase.discord && typeof socialBase.discord === 'object' ? socialBase.discord : {}),
-      },
-      youtube: {
-        ...defaultSettings.social.youtube,
-        ...(socialBase.youtube && typeof socialBase.youtube === 'object' ? socialBase.youtube : {}),
-      },
     },
   }
 
@@ -954,254 +937,14 @@ const normalizeSettings = (raw: unknown, fileExists: boolean) => {
     merged.ui.first_run_completed = false
   }
 
-  if (typeof merged.social.discord.webhook_url !== 'string') {
-    merged.social.discord.webhook_url = ''
-  }
-  merged.social.discord.webhook_url = merged.social.discord.webhook_url.trim()
-
-  if (typeof merged.social.discord.default_message_template !== 'string') {
-    merged.social.discord.default_message_template =
-      defaultSettings.social.discord.default_message_template
-  }
-
-  if (typeof merged.social.youtube.client_id !== 'string') {
-    merged.social.youtube.client_id = ''
-  }
-  merged.social.youtube.client_id = merged.social.youtube.client_id.trim()
-  if (!['managed', 'custom'].includes(merged.social.youtube.auth_mode)) {
-    merged.social.youtube.auth_mode = 'managed'
-  }
-  if (typeof merged.social.youtube.client_secret !== 'string') {
-    merged.social.youtube.client_secret = ''
-  }
-  merged.social.youtube.client_secret = merged.social.youtube.client_secret.trim()
-  if (typeof merged.social.youtube.refresh_token !== 'string') {
-    merged.social.youtube.refresh_token = ''
-  }
-  merged.social.youtube.refresh_token = merged.social.youtube.refresh_token.trim()
-  if (typeof merged.social.youtube.access_token !== 'string') {
-    merged.social.youtube.access_token = ''
-  }
-  merged.social.youtube.access_token = merged.social.youtube.access_token.trim()
-  if (typeof merged.social.youtube.channel_id !== 'string') {
-    merged.social.youtube.channel_id = ''
-  }
-  if (typeof merged.social.youtube.channel_title !== 'string') {
-    merged.social.youtube.channel_title = ''
-  }
-  if (typeof merged.social.youtube.default_title_template !== 'string') {
-    merged.social.youtube.default_title_template =
-      defaultSettings.social.youtube.default_title_template
-  }
-  if (typeof merged.social.youtube.default_description !== 'string') {
-    merged.social.youtube.default_description = defaultSettings.social.youtube.default_description
-  }
-  if (
-    typeof merged.social.youtube.token_expiry !== 'number' ||
-    !Number.isFinite(merged.social.youtube.token_expiry)
-  ) {
-    merged.social.youtube.token_expiry = 0
-  }
-
-  if (!['private', 'unlisted', 'public'].includes(merged.social.youtube.default_privacy)) {
-    merged.social.youtube.default_privacy = 'unlisted'
-  }
-
-  if (!Array.isArray(merged.social.youtube.default_tags)) {
-    merged.social.youtube.default_tags = []
-  }
-  merged.social.youtube.default_tags = merged.social.youtube.default_tags
-    .filter((tag): tag is string => typeof tag === 'string')
-    .map(tag => tag.trim())
-    .filter(Boolean)
-    .slice(0, 15)
-
   return merged
 }
 
 type NormalizedSettings = ReturnType<typeof normalizeSettings>
 
-type YouTubeAuthMode = 'managed' | 'custom'
-
-type ResolvedYouTubeCredentials = {
-  mode: YouTubeAuthMode
-  clientId: string
-  clientSecret: string
-}
-
-const getManagedYouTubeCredentials = () => {
-  const clientId =
-    process.env.CLIPVAULT_YOUTUBE_CLIENT_ID?.trim() || process.env.YOUTUBE_CLIENT_ID?.trim() || ''
-  const clientSecret =
-    process.env.CLIPVAULT_YOUTUBE_CLIENT_SECRET?.trim() ||
-    process.env.YOUTUBE_CLIENT_SECRET?.trim() ||
-    ''
-
-  return {
-    clientId,
-    clientSecret,
-    available: Boolean(clientId && clientSecret),
-  }
-}
-
-const resolveYouTubeAuthMode = (
-  settings: NormalizedSettings,
-  requestedMode?: string
-): YouTubeAuthMode => {
-  if (requestedMode === 'managed' || requestedMode === 'custom') {
-    return requestedMode
-  }
-
-  if (settings.social.youtube.auth_mode === 'custom') {
-    return 'custom'
-  }
-
-  const managed = getManagedYouTubeCredentials()
-  return managed.available ? 'managed' : 'custom'
-}
-
-const resolveYouTubeCredentials = (
-  settings: NormalizedSettings,
-  requestedMode?: string,
-  overrides?: { clientId?: string; clientSecret?: string }
-): ResolvedYouTubeCredentials => {
-  const mode = resolveYouTubeAuthMode(settings, requestedMode)
-
-  if (mode === 'managed') {
-    const managed = getManagedYouTubeCredentials()
-    if (!managed.available) {
-      throw new Error('ClipVault-managed YouTube sign-in is unavailable in this build.')
-    }
-
-    return {
-      mode,
-      clientId: managed.clientId,
-      clientSecret: managed.clientSecret,
-    }
-  }
-
-  const clientId = overrides?.clientId?.trim() || settings.social.youtube.client_id.trim() || ''
-  const clientSecret =
-    overrides?.clientSecret?.trim() || settings.social.youtube.client_secret.trim() || ''
-
-  if (!clientId || !clientSecret) {
-    throw new Error('Client ID and Client Secret are required for custom YouTube setup.')
-  }
-
-  return {
-    mode,
-    clientId,
-    clientSecret,
-  }
-}
-
-const getYouTubeProviderInfo = (settings: NormalizedSettings) => {
-  const managed = getManagedYouTubeCredentials()
-  return {
-    managedAvailable: managed.available,
-    activeMode: resolveYouTubeAuthMode(settings),
-    recommendedMode: managed.available ? ('managed' as const) : ('custom' as const),
-  }
-}
-
 const getConfigDir = (): string => {
   const appDataPath = process.env.APPDATA || app.getPath('appData')
   return join(appDataPath, 'ClipVault')
-}
-
-type PersistedSecureYouTubeSecrets = {
-  version: number
-  provider: 'youtube'
-  clientSecret?: string
-  refreshToken?: string
-  accessToken?: string
-}
-
-type YouTubeSecretSnapshot = {
-  clientSecret: string
-  refreshToken: string
-  accessToken: string
-}
-
-const getSecureSettingsPath = (): string => {
-  return join(getConfigDir(), 'settings.secure.json')
-}
-
-const encryptSecretForStorage = (secretValue: string): string => {
-  const trimmedValue = secretValue.trim()
-  if (!trimmedValue) {
-    return ''
-  }
-
-  const encryptedValue = safeStorage.encryptString(trimmedValue)
-  return encryptedValue.toString('base64')
-}
-
-const decryptSecretFromStorage = (encryptedValue: unknown): string => {
-  if (typeof encryptedValue !== 'string' || !encryptedValue.trim()) {
-    return ''
-  }
-
-  try {
-    const encryptedBuffer = Buffer.from(encryptedValue, 'base64')
-    return safeStorage.decryptString(encryptedBuffer)
-  } catch {
-    return ''
-  }
-}
-
-const persistSecureYouTubeSecrets = async (secrets: YouTubeSecretSnapshot): Promise<void> => {
-  const secureSettingsPath = getSecureSettingsPath()
-  const hasSecrets = Boolean(secrets.clientSecret || secrets.refreshToken || secrets.accessToken)
-
-  if (!hasSecrets) {
-    if (existsSync(secureSettingsPath)) {
-      await fsUnlinkAsync(secureSettingsPath).catch(() => {})
-    }
-    return
-  }
-
-  if (!safeStorage.isEncryptionAvailable()) {
-    throw new Error('Secure credential storage is unavailable on this system.')
-  }
-
-  const payload: PersistedSecureYouTubeSecrets = {
-    version: 1,
-    provider: 'youtube',
-    clientSecret: encryptSecretForStorage(secrets.clientSecret),
-    refreshToken: encryptSecretForStorage(secrets.refreshToken),
-    accessToken: encryptSecretForStorage(secrets.accessToken),
-  }
-
-  await writeFile(secureSettingsPath, JSON.stringify(payload, null, 2), 'utf-8')
-}
-
-const readSecureYouTubeSecrets = async (): Promise<Partial<YouTubeSecretSnapshot>> => {
-  const secureSettingsPath = getSecureSettingsPath()
-  if (!existsSync(secureSettingsPath)) {
-    return {}
-  }
-
-  if (!safeStorage.isEncryptionAvailable()) {
-    console.error(
-      '[Settings] Secure credential storage is unavailable; cannot decrypt YouTube secrets.'
-    )
-    return {}
-  }
-
-  try {
-    const content = await readFile(secureSettingsPath, 'utf-8')
-    const parsed = JSON.parse(content) as PersistedSecureYouTubeSecrets
-
-    return {
-      clientSecret: decryptSecretFromStorage(parsed.clientSecret),
-      refreshToken: decryptSecretFromStorage(parsed.refreshToken),
-      accessToken: decryptSecretFromStorage(parsed.accessToken),
-    }
-  } catch (error) {
-    console.error('[Settings] Failed to read secure YouTube secrets:', error)
-    return {}
-  }
 }
 
 const persistNormalizedSettings = async (settings: NormalizedSettings): Promise<void> => {
@@ -1212,33 +955,21 @@ const persistNormalizedSettings = async (settings: NormalizedSettings): Promise<
     await mkdir(configDir, { recursive: true })
   }
 
+  const previous = await readSettingsFile(settingsPath)
   const normalizedToPersist = normalizeSettings(settings, true)
-  const secretSnapshot: YouTubeSecretSnapshot = {
-    clientSecret: normalizedToPersist.social.youtube.client_secret.trim(),
-    refreshToken: normalizedToPersist.social.youtube.refresh_token.trim(),
-    accessToken: normalizedToPersist.social.youtube.access_token.trim(),
-  }
-
-  try {
-    await persistSecureYouTubeSecrets(secretSnapshot)
-  } catch (error) {
-    console.error('[Settings] Failed to persist secure YouTube secrets:', error)
-    throw error
-  }
-
-  const sanitizedSettings = normalizeSettings(normalizedToPersist, true)
-  sanitizedSettings.social.youtube.client_secret = ''
-  sanitizedSettings.social.youtube.refresh_token = ''
-  sanitizedSettings.social.youtube.access_token = ''
-
+  // Preserve opaque legacy settings on disk for downgrades, only from the existing file.
+  const persisted =
+    previous && 'social' in previous
+      ? { ...normalizedToPersist, social: previous.social }
+      : normalizedToPersist
   // Replace the file in one step and keep the last good one. A power cut in the
   // middle must not cost anyone their settings.
   const partialPath = `${settingsPath}.partial`
-  await writeFile(partialPath, JSON.stringify(sanitizedSettings, null, 2), {
+  await writeFile(partialPath, JSON.stringify(persisted, null, 2), {
     encoding: 'utf-8',
     flush: true,
   })
-  if (await readSettingsFile(settingsPath)) {
+  if (previous) {
     await copyFile(settingsPath, `${settingsPath}.backup`).catch(error =>
       console.warn('[Settings] Could not keep a backup:', error)
     )
@@ -1279,80 +1010,7 @@ const readNormalizedSettings = async (): Promise<NormalizedSettings> => {
 
   try {
     const content = await readFile(settingsPath, 'utf-8')
-    const normalized = normalizeSettings(JSON.parse(content), true)
-
-    const secureSecrets = await readSecureYouTubeSecrets()
-
-    const plaintextSecrets: YouTubeSecretSnapshot = {
-      clientSecret: normalized.social.youtube.client_secret.trim(),
-      refreshToken: normalized.social.youtube.refresh_token.trim(),
-      accessToken: normalized.social.youtube.access_token.trim(),
-    }
-
-    const resolvedSecrets: YouTubeSecretSnapshot = {
-      clientSecret:
-        typeof secureSecrets.clientSecret === 'string' ? secureSecrets.clientSecret.trim() : '',
-      refreshToken:
-        typeof secureSecrets.refreshToken === 'string' ? secureSecrets.refreshToken.trim() : '',
-      accessToken:
-        typeof secureSecrets.accessToken === 'string' ? secureSecrets.accessToken.trim() : '',
-    }
-
-    const migrationSecrets: Partial<YouTubeSecretSnapshot> = {}
-
-    if (!resolvedSecrets.clientSecret && plaintextSecrets.clientSecret) {
-      migrationSecrets.clientSecret = plaintextSecrets.clientSecret
-    }
-    if (!resolvedSecrets.refreshToken && plaintextSecrets.refreshToken) {
-      migrationSecrets.refreshToken = plaintextSecrets.refreshToken
-    }
-    if (!resolvedSecrets.accessToken && plaintextSecrets.accessToken) {
-      migrationSecrets.accessToken = plaintextSecrets.accessToken
-    }
-
-    if (
-      migrationSecrets.clientSecret ||
-      migrationSecrets.refreshToken ||
-      migrationSecrets.accessToken
-    ) {
-      try {
-        const nextSecrets: YouTubeSecretSnapshot = {
-          clientSecret: resolvedSecrets.clientSecret || migrationSecrets.clientSecret || '',
-          refreshToken: resolvedSecrets.refreshToken || migrationSecrets.refreshToken || '',
-          accessToken: resolvedSecrets.accessToken || migrationSecrets.accessToken || '',
-        }
-
-        await persistSecureYouTubeSecrets(nextSecrets)
-        resolvedSecrets.clientSecret = nextSecrets.clientSecret
-        resolvedSecrets.refreshToken = nextSecrets.refreshToken
-        resolvedSecrets.accessToken = nextSecrets.accessToken
-
-        const migratedSanitizedSettings = normalizeSettings(normalized, true)
-        migratedSanitizedSettings.social.youtube.client_secret = ''
-        migratedSanitizedSettings.social.youtube.refresh_token = ''
-        migratedSanitizedSettings.social.youtube.access_token = ''
-
-        await writeFile(settingsPath, JSON.stringify(migratedSanitizedSettings, null, 2), 'utf-8')
-      } catch (error) {
-        console.error('[Settings] Failed to migrate legacy plaintext YouTube secrets:', error)
-      }
-    }
-
-    normalized.social.youtube.client_secret = ''
-    normalized.social.youtube.refresh_token = ''
-    normalized.social.youtube.access_token = ''
-
-    if (resolvedSecrets.clientSecret) {
-      normalized.social.youtube.client_secret = resolvedSecrets.clientSecret
-    }
-    if (resolvedSecrets.refreshToken) {
-      normalized.social.youtube.refresh_token = resolvedSecrets.refreshToken
-    }
-    if (resolvedSecrets.accessToken) {
-      normalized.social.youtube.access_token = resolvedSecrets.accessToken
-    }
-
-    return normalized
+    return normalizeSettings(JSON.parse(content), true)
   } catch (error) {
     console.error('Failed to parse settings, using defaults:', error)
     return normalizeSettings(null, false)
@@ -1361,13 +1019,6 @@ const readNormalizedSettings = async (): Promise<NormalizedSettings> => {
 
 const sanitizeSettingsForRenderer = (settings: NormalizedSettings): NormalizedSettings => {
   const safe = normalizeSettings(settings, true)
-  safe.social.discord.webhook_url = safe.social.discord.webhook_url
-    ? DISCORD_WEBHOOK_RENDERER_PLACEHOLDER
-    : ''
-  safe.social.youtube.access_token = ''
-  safe.social.youtube.refresh_token = ''
-  safe.social.youtube.token_expiry = 0
-  safe.social.youtube.client_secret = ''
   // Show the switch as off when the graphics driver turned it off.
   if (gpuMode.disabledByCrashes) safe.ui.hardware_acceleration = false
   return safe
@@ -1413,12 +1064,12 @@ const GAME_TAG_SMALL_WORDS = new Set([
 let cachedGameAliasMap: Map<string, string> | null = null
 let cachedGameAliasMapSourcePath: string | null = null
 let cachedGameAliasMapSourceMtimeMs = 0
-const DISCORD_WEBHOOK_RENDERER_PLACEHOLDER = 'configured'
 const WINDOWS_RESERVED_FILENAME_CHARS_REGEX = /[<>:"/\\|?*]/
 const WINDOWS_RESERVED_DEVICE_NAME_REGEX = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i
 
 const isSafeClipId = (clipId: string): boolean => {
   if (
+    typeof clipId !== 'string' ||
     !clipId.trim() ||
     clipId === '.' ||
     clipId === '..' ||
@@ -1438,23 +1089,10 @@ const isSafeClipId = (clipId: string): boolean => {
   return true
 }
 
-const isSafeProtocolFilename = (fileName: string, expectedExtension: string): boolean => {
-  if (!fileName.trim() || WINDOWS_RESERVED_FILENAME_CHARS_REGEX.test(fileName)) {
-    return false
-  }
-
-  if (!fileName.toLowerCase().endsWith(expectedExtension)) {
-    return false
-  }
-
-  for (let index = 0; index < fileName.length; index += 1) {
-    if (fileName.charCodeAt(index) < 32) {
-      return false
-    }
-  }
-
-  return true
-}
+const isSafeProtocolFilename = (fileName: string, expectedExtension: string): boolean =>
+  typeof fileName === 'string' &&
+  fileName.toLowerCase().endsWith(expectedExtension) &&
+  isSafeClipId(fileName.slice(0, -expectedExtension.length))
 
 const resolveProtocolResourcePath = (type: string, encodedFilename: string): string | null => {
   const fileName = decodeURIComponent(encodedFilename)
@@ -1663,6 +1301,63 @@ const ensureSafeClipScopedPath = (rootPath: string, clipId: string, suffix: stri
   return resolvedPath
 }
 
+function mp4Path(root: string, filename: string): string {
+  if (!isSafeProtocolFilename(filename, '.mp4')) throw new Error('Invalid MP4 filename.')
+  return ensureSafeClipScopedPath(root, filename.slice(0, -4), filename.slice(-4))
+}
+
+// Only direct children of the selected library are recordings. Never pass an
+// untrusted path or URL through to FFmpeg, even when it normalizes inside the root.
+function recordingPath(root: string, input: string): string {
+  const path = mp4Path(root, basename(input))
+  if (
+    !isAbsolute(input) ||
+    /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(input) ||
+    relative(path, input) !== ''
+  ) {
+    throw new Error('Invalid recording path.')
+  }
+  return path
+}
+
+async function recordingStats(path: string) {
+  const info = await lstat(path)
+  if (!info.isFile()) throw new Error('Expected a regular recording file.')
+  return info
+}
+
+async function ensureLibraryFolder(path: string) {
+  await mkdir(path, { recursive: true })
+  // Reject junctions and symlinks, including those pointing outside the library.
+  if (!(await lstat(path)).isDirectory()) throw new Error('Invalid library folder.')
+}
+
+async function existingFile(path: string) {
+  try {
+    return await lstat(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+}
+
+async function migrateMetadata(root: string, filename: string) {
+  const suffix = '.clipvault.json'
+  if (!filename.endsWith(suffix)) throw new Error('Invalid metadata filename.')
+  const id = filename.slice(0, -suffix.length)
+  const source = ensureSafeClipScopedPath(root, id, suffix)
+  const folder = join(root, 'clips-metadata')
+  const target = ensureSafeClipScopedPath(folder, id, '.json')
+  if (!(await lstat(source)).isFile()) throw new Error('Invalid metadata source.')
+  await ensureLibraryFolder(folder)
+  const info = await existingFile(target)
+  if (info && (!info.isFile() || info.nlink > 1)) throw new Error('Invalid metadata target.')
+  const existing = info ? JSON.parse(await readFile(target, 'utf-8')) : {}
+  const legacy = JSON.parse(await readFile(source, 'utf-8'))
+  await writeFile(target, JSON.stringify({ ...existing, ...legacy }, null, 2), 'utf-8')
+  await fsUnlinkAsync(source)
+}
+
 const ensureSafeClipMetadataPath = (clipId: string): string =>
   ensureSafeClipScopedPath(join(getClipsPath(), 'clips-metadata'), clipId, '.json')
 
@@ -1794,68 +1489,6 @@ ipcMain.handle('settings:save', async (_, settings: unknown) => {
       return { success: false, error: 'Choose a game or app window before saving.' }
     }
     const existingSettings = await readNormalizedSettings()
-    const incomingWebhookUrl = normalized.social.discord.webhook_url.trim()
-
-    if (!incomingWebhookUrl) {
-      normalized.social.discord.webhook_url = ''
-    } else if (incomingWebhookUrl === DISCORD_WEBHOOK_RENDERER_PLACEHOLDER) {
-      normalized.social.discord.webhook_url = existingSettings.social.discord.webhook_url
-    }
-
-    const incomingClientId = normalized.social.youtube.client_id.trim()
-    const incomingClientSecret = normalized.social.youtube.client_secret.trim()
-    const authModeChanged =
-      normalized.social.youtube.auth_mode !== existingSettings.social.youtube.auth_mode
-    const clientIdChanged =
-      incomingClientId.length > 0 &&
-      incomingClientId !== existingSettings.social.youtube.client_id.trim()
-    const clientSecretChanged =
-      incomingClientSecret.length > 0 &&
-      incomingClientSecret !== existingSettings.social.youtube.client_secret.trim()
-
-    // Preserve sensitive YouTube credentials/tokens unless explicitly provided.
-    if (!normalized.social.youtube.client_id && existingSettings.social.youtube.client_id) {
-      normalized.social.youtube.client_id = existingSettings.social.youtube.client_id
-    }
-    if (!normalized.social.youtube.client_secret && existingSettings.social.youtube.client_secret) {
-      normalized.social.youtube.client_secret = existingSettings.social.youtube.client_secret
-    }
-
-    if (authModeChanged || clientIdChanged || clientSecretChanged) {
-      // OAuth client/mode changed; clear connection state and require reconnect.
-      normalized.social.youtube.refresh_token = ''
-      normalized.social.youtube.access_token = ''
-      normalized.social.youtube.token_expiry = 0
-      normalized.social.youtube.channel_id = ''
-      normalized.social.youtube.channel_title = ''
-    } else {
-      if (
-        !normalized.social.youtube.refresh_token &&
-        existingSettings.social.youtube.refresh_token
-      ) {
-        normalized.social.youtube.refresh_token = existingSettings.social.youtube.refresh_token
-      }
-      if (!normalized.social.youtube.access_token && existingSettings.social.youtube.access_token) {
-        normalized.social.youtube.access_token = existingSettings.social.youtube.access_token
-      }
-      if (!normalized.social.youtube.token_expiry && existingSettings.social.youtube.token_expiry) {
-        normalized.social.youtube.token_expiry = existingSettings.social.youtube.token_expiry
-      }
-      if (!normalized.social.youtube.channel_id && existingSettings.social.youtube.channel_id) {
-        normalized.social.youtube.channel_id = existingSettings.social.youtube.channel_id
-      }
-      if (
-        !normalized.social.youtube.channel_title &&
-        existingSettings.social.youtube.channel_title
-      ) {
-        normalized.social.youtube.channel_title = existingSettings.social.youtube.channel_title
-      }
-    }
-
-    if (normalized.ui.first_run_completed == null) {
-      normalized.ui.first_run_completed = true
-    }
-
     if (gpuMode.disabledByCrashes) {
       if (normalized.ui.hardware_acceleration) gpuMode.retry()
       // The switch was off because of the driver, not because the user chose it.
@@ -2232,33 +1865,6 @@ ipcMain.handle('clips:saveMetadata', (_, clipId: string, metadata: unknown) => {
   return job
 })
 
-// Get clip metadata
-ipcMain.handle('clips:getMetadata', async (_, clipId: string) => {
-  try {
-    const metadataPath = ensureSafeClipMetadataPath(clipId)
-    if (!existsSync(metadataPath)) {
-      return null
-    }
-    const content = await readFile(metadataPath, 'utf-8')
-    const parsed = JSON.parse(content)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return parsed
-    }
-
-    const gameAliasMap = await ensureGameAliasMapLoaded()
-    const normalized = normalizeGameTagInMetadata(parsed as Record<string, unknown>, gameAliasMap)
-
-    if (normalized.changed && normalized.metadata) {
-      await writeFile(metadataPath, JSON.stringify(normalized.metadata, null, 2), 'utf-8')
-    }
-
-    return normalized.metadata
-  } catch (error) {
-    console.error('Failed to get metadata:', error)
-    return null
-  }
-})
-
 // Delete clip after readers have released the file.
 ipcMain.handle('clips:delete', async (_, clipId: string) => {
   const videoPath = ensureSafeClipVideoPath(clipId)
@@ -2286,35 +1892,6 @@ ipcMain.handle('clips:delete', async (_, clipId: string) => {
     return { success: true }
   } finally {
     deletingClips.delete(clipId)
-  }
-})
-
-// Save editor state (playhead only, since trim/audio are in main metadata)
-ipcMain.handle('editor:saveState', async (_, clipId: string, state: unknown) => {
-  try {
-    const metadataDir = join(getClipsPath(), 'clips-metadata')
-    if (!existsSync(metadataDir)) {
-      await mkdir(metadataDir, { recursive: true })
-    }
-    const statePath = ensureSafeClipMetadataPath(clipId)
-    // Merge with existing metadata if any
-    const existingContent = existsSync(statePath)
-      ? JSON.parse(await readFile(statePath, 'utf-8'))
-      : {}
-    const existingObj =
-      typeof existingContent === 'object' && existingContent !== null ? existingContent : {}
-    const stateObj = typeof state === 'object' && state !== null ? state : {}
-    const mergedState = { ...existingObj, ...stateObj } as Record<string, unknown>
-
-    const gameAliasMap = await ensureGameAliasMapLoaded()
-    const normalized = normalizeGameTagInMetadata(mergedState, gameAliasMap)
-
-    await writeFile(statePath, JSON.stringify(normalized.metadata, null, 2), 'utf-8')
-    console.log(`[Editor] Saved state for clip ${clipId}`)
-    return true
-  } catch (error) {
-    console.error('Failed to save editor state:', error)
-    throw error
   }
 })
 
@@ -2382,13 +1959,6 @@ ipcMain.handle('dialog:openExecutable', async () => {
     title: 'Select Application (.exe)',
     filters: [{ name: 'Windows Applications', extensions: ['exe'] }],
   })
-  return result
-})
-
-// Show save dialog
-ipcMain.handle('dialog:save', async (_, options) => {
-  if (!mainWindow) return null
-  const result = await dialog.showSaveDialog(mainWindow, options)
   return result
 })
 
@@ -2507,12 +2077,8 @@ ipcMain.handle(
 // Get video file URL for loading in video element
 ipcMain.handle('video:getFileUrl', async (_, filename: string) => {
   try {
-    const filePath = join(getClipsPath(), filename)
-
-    if (!existsSync(filePath)) {
-      console.error('Video file not found:', filePath)
-      return { success: false, error: 'File not found' }
-    }
+    const filePath = mp4Path(getClipsPath(), filename)
+    await recordingStats(filePath)
 
     // Return the file:// URL which the renderer can use directly
     // Note: webSecurity is disabled in the window, so file:// URLs work
@@ -2563,7 +2129,8 @@ const videoMetadataCache = new VideoMetadataCache(
 
 ipcMain.handle('clips:getVideoMetadata', async (_, videoPath: string) => {
   try {
-    return await videoMetadataCache.get(videoPath, () => stat(videoPath))
+    const path = recordingPath(watchedClipsPath ?? getClipsPath(), videoPath)
+    return await videoMetadataCache.get(path, () => recordingStats(path))
   } catch (error) {
     console.error('Failed to get video metadata:', error)
     throw error
@@ -2641,9 +2208,7 @@ function startClipsWatcher(directory = getClipsPath()) {
     onAdd: async filename => {
       const filePath = join(clipsDir, filename)
       if (!suppressFileWatcher) {
-        BrowserWindow.getAllWindows().forEach(window => {
-          window.webContents.send('clips:new', { filename, path: filePath })
-        })
+        sendToMain('clips:new', { filename, path: filePath })
       }
 
       try {
@@ -2654,9 +2219,7 @@ function startClipsWatcher(directory = getClipsPath()) {
     },
     onRemove: filename => {
       if (suppressFileWatcher) return
-      BrowserWindow.getAllWindows().forEach(window => {
-        window.webContents.send('clips:removed', { filename })
-      })
+      sendToMain('clips:removed', { filename })
     },
     onError: error => {
       console.error('[ClipsWatcher] Error:', error)
@@ -2678,32 +2241,6 @@ function stopClipsWatcher() {
     clipsWatcher = null
     watchedClipsPath = null
     console.log('[ClipsWatcher] Stopped')
-  }
-}
-
-type HttpTextResponse = {
-  statusCode: number
-  headers: Record<string, string | string[] | undefined>
-  body: string
-}
-
-type YouTubePrivacy = 'private' | 'unlisted' | 'public'
-
-const encodeFormBody = (params: Record<string, string>): string => {
-  return Object.entries(params)
-    .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
-    .join('&')
-}
-
-const parseJsonSafe = <T>(raw: string): T | null => {
-  if (!raw.trim()) {
-    return null
-  }
-
-  try {
-    return JSON.parse(raw) as T
-  } catch {
-    return null
   }
 }
 
@@ -2733,149 +2270,6 @@ const parseFps = (rateString: string | undefined): number => {
   return Number.isFinite(parsed) ? parsed : 0
 }
 
-const performHttpRequest = async (
-  method: 'GET' | 'POST' | 'PUT',
-  urlString: string,
-  headers: Record<string, string | number> = {},
-  body?: string | Buffer,
-  timeoutMs = 60_000
-): Promise<HttpTextResponse> => {
-  const url = new URL(urlString)
-
-  return await new Promise((resolve, reject) => {
-    const req = httpsRequest(
-      {
-        method,
-        protocol: url.protocol,
-        hostname: url.hostname,
-        port: url.port ? Number(url.port) : undefined,
-        path: `${url.pathname}${url.search}`,
-        headers,
-      },
-      res => {
-        const chunks: Buffer[] = []
-        res.on('data', chunk => {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
-        })
-        res.on('end', () => {
-          resolve({
-            statusCode: res.statusCode || 0,
-            headers: res.headers,
-            body: Buffer.concat(chunks).toString('utf-8'),
-          })
-        })
-      }
-    )
-
-    req.on('error', reject)
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`))
-    })
-
-    if (body) {
-      req.write(body)
-    }
-
-    req.end()
-  })
-}
-
-const uploadFileToUrl = async (
-  uploadUrl: string,
-  filePath: string,
-  headers: Record<string, string | number>,
-  timeoutMs = 10 * 60_000,
-  startByte = 0
-): Promise<HttpTextResponse> => {
-  const stats = await stat(filePath)
-  if (stats.size <= 0) {
-    throw new Error('Cannot upload empty file to YouTube.')
-  }
-
-  if (startByte < 0 || startByte >= stats.size) {
-    throw new Error(`Invalid upload offset (${startByte}) for file size ${stats.size}.`)
-  }
-
-  const safeStartByte = startByte
-  const remainingBytes = stats.size - safeStartByte
-  const url = new URL(uploadUrl)
-
-  return await new Promise((resolve, reject) => {
-    const req = httpsRequest(
-      {
-        method: 'PUT',
-        protocol: url.protocol,
-        hostname: url.hostname,
-        port: url.port ? Number(url.port) : undefined,
-        path: `${url.pathname}${url.search}`,
-        headers: {
-          ...headers,
-          'Content-Length': remainingBytes,
-          'Content-Range': `bytes ${safeStartByte}-${stats.size - 1}/${stats.size}`,
-        },
-      },
-      res => {
-        const chunks: Buffer[] = []
-        res.on('data', chunk => {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
-        })
-        res.on('end', () => {
-          resolve({
-            statusCode: res.statusCode || 0,
-            headers: res.headers,
-            body: Buffer.concat(chunks).toString('utf-8'),
-          })
-        })
-      }
-    )
-
-    req.on('error', reject)
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`Upload timed out after ${timeoutMs}ms`))
-    })
-
-    const stream = createReadStream(filePath, { start: safeStartByte })
-    stream.on('error', error => {
-      req.destroy(error)
-      reject(error)
-    })
-    stream.pipe(req)
-  })
-}
-
-type ShareTemplateContext = {
-  clip_name: string
-  filename: string
-  date: string
-  time: string
-}
-
-const getShareTemplateContext = (filePath: string): ShareTemplateContext => {
-  const filename = basename(filePath)
-  const clipName = filename.replace(/\.[^.]+$/, '')
-  const now = new Date()
-
-  return {
-    clip_name: clipName,
-    filename,
-    date: now.toISOString().slice(0, 10),
-    time: now.toTimeString().slice(0, 8),
-  }
-}
-
-const renderShareTemplate = (template: string, context: ShareTemplateContext): string => {
-  if (!template.trim()) {
-    return ''
-  }
-
-  return template.replace(
-    /\{(clip_name|filename|date|time)\}/g,
-    (_, key: keyof ShareTemplateContext) => {
-      return context[key] || ''
-    }
-  )
-}
-
 const renderHtmlTemplate = (template: string, replacements: Record<string, string>): string => {
   let rendered = template
 
@@ -2898,11 +2292,17 @@ const validateExportSharePath = async (
     return { valid: false, error: 'Missing share file path.' }
   }
 
-  const resolvedPath = resolve(candidatePath)
-  const exportedClipsRoot = resolve(join(getClipsPath(), 'exported-clips'))
+  const exportedClipsRoot = resolve(getClipsPath(), 'exported-clips')
+  let resolvedPath: string
+  try {
+    resolvedPath = recordingPath(exportedClipsRoot, candidatePath)
+  } catch {
+    return { valid: false, error: 'Invalid export path.' }
+  }
 
   let canonicalExportedClipsRoot: string
   try {
+    if (!(await lstat(exportedClipsRoot)).isDirectory()) throw new Error('Invalid export folder.')
     canonicalExportedClipsRoot = await fsRealpath(exportedClipsRoot)
   } catch {
     return {
@@ -2913,6 +2313,7 @@ const validateExportSharePath = async (
 
   let canonicalCandidatePath: string
   try {
+    await recordingStats(resolvedPath)
     canonicalCandidatePath = await fsRealpath(resolvedPath)
   } catch {
     return {
@@ -2928,7 +2329,7 @@ const validateExportSharePath = async (
     }
   }
 
-  if (!canonicalCandidatePath.toLowerCase().endsWith('.mp4')) {
+  if (!isSafeProtocolFilename(basename(canonicalCandidatePath), '.mp4')) {
     return {
       valid: false,
       error: 'Only MP4 exports can be shared.',
@@ -2938,539 +2339,6 @@ const validateExportSharePath = async (
   return {
     valid: true,
     filePath: canonicalCandidatePath,
-  }
-}
-
-const isValidDiscordWebhookUrl = (candidate: string): boolean => {
-  try {
-    const parsed = new URL(candidate)
-    const hostname = parsed.hostname.toLowerCase()
-    const isDiscordHost =
-      hostname === 'discord.com' ||
-      hostname === 'discordapp.com' ||
-      hostname.endsWith('.discord.com')
-
-    return (
-      parsed.protocol === 'https:' && isDiscordHost && parsed.pathname.startsWith('/api/webhooks/')
-    )
-  } catch {
-    return false
-  }
-}
-
-const sanitizeMultipartFilename = (fileName: string): string => {
-  const sanitized = fileName
-    .replace(/[\r\n\0]/g, '')
-    .replace(/[^A-Za-z0-9._-]/g, '_')
-    .replace(/^[_\-.]+/, '')
-    .replace(/[_\-.]+$/, '')
-
-  return sanitized || 'clip.mp4'
-}
-
-const ALLOWED_EXTERNAL_HOSTS = [
-  'discord.com',
-  'google.com',
-  'googleapis.com',
-  'support.discord.com',
-  'youtube.com',
-]
-
-const validateExternalUrl = (
-  candidateUrl: string
-): { valid: true; url: string } | { valid: false; error: string } => {
-  if (typeof candidateUrl !== 'string' || !candidateUrl.trim()) {
-    return {
-      valid: false,
-      error: 'invalid URL',
-    }
-  }
-
-  let parsed: URL
-  try {
-    parsed = new URL(candidateUrl.trim())
-  } catch {
-    return {
-      valid: false,
-      error: 'invalid-url',
-    }
-  }
-
-  if (parsed.protocol !== 'https:' || !parsed.hostname) {
-    return {
-      valid: false,
-      error: 'disallowed-url',
-    }
-  }
-
-  const hostname = parsed.hostname.toLowerCase()
-  const hostAllowed = ALLOWED_EXTERNAL_HOSTS.some(
-    allowedHost => hostname === allowedHost || hostname.endsWith(`.${allowedHost}`)
-  )
-
-  if (!hostAllowed) {
-    return {
-      valid: false,
-      error: 'disallowed-url',
-    }
-  }
-
-  return {
-    valid: true,
-    url: parsed.toString(),
-  }
-}
-type DiscordWebhookMessage = {
-  id?: string
-  channel_id?: string
-  attachments?: Array<{ url?: string }>
-}
-
-const uploadToDiscord = async (
-  webhookUrl: string,
-  filePath: string,
-  message: string
-): Promise<{ messageId?: string; messageUrl?: string; attachmentUrl?: string }> => {
-  const url = new URL(webhookUrl)
-  url.searchParams.set('wait', 'true')
-
-  const fileName = sanitizeMultipartFilename(basename(filePath))
-  const fileStats = await stat(filePath)
-  const boundary = `----ClipVaultBoundary${Date.now()}`
-
-  const payload = {
-    content: message.slice(0, 2000),
-  }
-
-  const preamble = Buffer.from(
-    `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="payload_json"\r\n\r\n` +
-      `${JSON.stringify(payload)}\r\n` +
-      `--${boundary}\r\n` +
-      `Content-Disposition: form-data; name="files[0]"; filename="${fileName}"\r\n` +
-      `Content-Type: video/mp4\r\n\r\n`,
-    'utf-8'
-  )
-  const ending = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf-8')
-  const contentLength = preamble.byteLength + fileStats.size + ending.byteLength
-
-  const response = await new Promise<HttpTextResponse>((resolve, reject) => {
-    const req = httpsRequest(
-      {
-        method: 'POST',
-        protocol: url.protocol,
-        hostname: url.hostname,
-        port: url.port ? Number(url.port) : undefined,
-        path: `${url.pathname}${url.search}`,
-        headers: {
-          'Content-Type': `multipart/form-data; boundary=${boundary}`,
-          'Content-Length': contentLength,
-        },
-      },
-      res => {
-        const chunks: Buffer[] = []
-        res.on('data', chunk => {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
-        })
-        res.on('end', () => {
-          resolve({
-            statusCode: res.statusCode || 0,
-            headers: res.headers,
-            body: Buffer.concat(chunks).toString('utf-8'),
-          })
-        })
-      }
-    )
-
-    req.on('error', reject)
-    req.setTimeout(60_000, () => {
-      req.destroy(new Error('Discord upload request timed out after 60000ms'))
-    })
-
-    req.write(preamble)
-    const fileStream = createReadStream(filePath)
-    fileStream.on('error', error => {
-      req.destroy(error)
-    })
-    fileStream.on('end', () => {
-      req.end(ending)
-    })
-    fileStream.pipe(req, { end: false })
-  })
-
-  if (response.statusCode < 200 || response.statusCode >= 300) {
-    throw new Error(`Discord upload failed (${response.statusCode}): ${response.body}`)
-  }
-
-  const payloadResult = parseJsonSafe<DiscordWebhookMessage>(response.body)
-  const attachmentUrl = payloadResult?.attachments?.[0]?.url
-  const messageId = payloadResult?.id
-  const channelId = payloadResult?.channel_id
-  const messageUrl =
-    messageId && channelId
-      ? `https://discord.com/channels/@me/${channelId}/${messageId}`
-      : undefined
-
-  return {
-    messageId,
-    messageUrl,
-    attachmentUrl,
-  }
-}
-
-type YouTubeChannelResponse = {
-  items?: Array<{
-    id?: string
-    snippet?: {
-      title?: string
-    }
-  }>
-}
-
-type YouTubeTokenResponse = {
-  access_token?: string
-  expires_in?: number
-  refresh_token?: string
-  error?: string
-  error_description?: string
-}
-
-type YouTubeDeviceAuthSession = {
-  mode: YouTubeAuthMode
-  clientId: string
-  clientSecret: string
-  expiresAt: number
-}
-
-const youtubeDeviceAuthSessions = new Map<string, YouTubeDeviceAuthSession>()
-const youtubeDeviceAuthSessionCleanupTimers = new Map<string, ReturnType<typeof setTimeout>>()
-
-const clearYouTubeDeviceAuthCleanupTimer = (deviceCode: string): void => {
-  const existingTimer = youtubeDeviceAuthSessionCleanupTimers.get(deviceCode)
-  if (existingTimer) {
-    clearTimeout(existingTimer)
-    youtubeDeviceAuthSessionCleanupTimers.delete(deviceCode)
-  }
-}
-
-const removeYouTubeDeviceAuthSession = (deviceCode: string): void => {
-  youtubeDeviceAuthSessions.delete(deviceCode)
-  clearYouTubeDeviceAuthCleanupTimer(deviceCode)
-}
-
-const scheduleYouTubeDeviceAuthSessionCleanup = (deviceCode: string, expiresAt: number): void => {
-  clearYouTubeDeviceAuthCleanupTimer(deviceCode)
-
-  const delayMs = Math.max(0, expiresAt - Date.now())
-  const cleanupTimer = setTimeout(() => {
-    youtubeDeviceAuthSessions.delete(deviceCode)
-    youtubeDeviceAuthSessionCleanupTimers.delete(deviceCode)
-  }, delayMs)
-
-  cleanupTimer.unref?.()
-  youtubeDeviceAuthSessionCleanupTimers.set(deviceCode, cleanupTimer)
-}
-
-const fetchYouTubeChannel = async (accessToken: string) => {
-  const response = await performHttpRequest(
-    'GET',
-    'https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true',
-    {
-      Authorization: `Bearer ${accessToken}`,
-    }
-  )
-
-  if (response.statusCode < 200 || response.statusCode >= 300) {
-    throw new Error(`Failed to fetch YouTube channel (${response.statusCode})`)
-  }
-
-  const payload = parseJsonSafe<YouTubeChannelResponse>(response.body)
-  const firstChannel = payload?.items?.[0]
-
-  return {
-    channelId: firstChannel?.id || '',
-    channelTitle: firstChannel?.snippet?.title || 'Connected account',
-  }
-}
-
-const refreshYouTubeAccessToken = async (
-  settings: NormalizedSettings
-): Promise<{ accessToken: string; updatedSettings: NormalizedSettings }> => {
-  const credentials = resolveYouTubeCredentials(settings)
-  const refreshToken = settings.social.youtube.refresh_token.trim()
-
-  if (!refreshToken) {
-    throw new Error('YouTube is not configured. Connect your account in Settings first.')
-  }
-
-  const body = encodeFormBody({
-    client_id: credentials.clientId,
-    client_secret: credentials.clientSecret,
-    refresh_token: refreshToken,
-    grant_type: 'refresh_token',
-  })
-
-  const tokenResponse = await performHttpRequest(
-    'POST',
-    'https://oauth2.googleapis.com/token',
-    {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'Content-Length': Buffer.byteLength(body),
-    },
-    body
-  )
-
-  const tokenPayload = parseJsonSafe<YouTubeTokenResponse>(tokenResponse.body)
-
-  if (
-    tokenResponse.statusCode < 200 ||
-    tokenResponse.statusCode >= 300 ||
-    !tokenPayload?.access_token
-  ) {
-    const reason = tokenPayload?.error_description || tokenPayload?.error || tokenResponse.body
-    throw new Error(`Failed to refresh YouTube token: ${reason}`)
-  }
-
-  const nextSettings = normalizeSettings(settings, true)
-  nextSettings.social.youtube.access_token = tokenPayload.access_token
-  nextSettings.social.youtube.token_expiry = Date.now() + (tokenPayload.expires_in || 3600) * 1000
-  await persistNormalizedSettings(nextSettings)
-
-  return {
-    accessToken: tokenPayload.access_token,
-    updatedSettings: nextSettings,
-  }
-}
-
-const ensureYouTubeAccessToken = async (): Promise<{
-  accessToken: string
-  settings: NormalizedSettings
-}> => {
-  const settings = await readNormalizedSettings()
-  const currentToken = settings.social.youtube.access_token
-  const tokenExpiry = settings.social.youtube.token_expiry
-
-  if (currentToken && tokenExpiry > Date.now() + 60_000) {
-    return {
-      accessToken: currentToken,
-      settings,
-    }
-  }
-
-  const refreshed = await refreshYouTubeAccessToken(settings)
-  return {
-    accessToken: refreshed.accessToken,
-    settings: refreshed.updatedSettings,
-  }
-}
-
-const isRetryableYouTubeUploadStatus = (statusCode: number): boolean => {
-  return statusCode === 308 || statusCode === 429 || statusCode >= 500
-}
-
-const getYouTubeUploadRetryDelayMs = (attempt: number): number => {
-  const baseDelayMs = Math.min(1000 * 2 ** Math.max(0, attempt - 1), 10_000)
-  const jitterMs = Math.floor(Math.random() * 250)
-  return baseDelayMs + jitterMs
-}
-
-type YouTubeUploadResumeState = {
-  nextByte: number
-  completedResponse?: HttpTextResponse
-}
-
-const queryYouTubeUploadResumeState = async (
-  uploadUrl: string,
-  accessToken: string,
-  totalSize: number
-): Promise<YouTubeUploadResumeState> => {
-  try {
-    const response = await performHttpRequest(
-      'PUT',
-      uploadUrl,
-      {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Length': 0,
-        'Content-Range': `bytes */${totalSize}`,
-      },
-      undefined,
-      30_000
-    )
-
-    if (response.statusCode >= 200 && response.statusCode < 300) {
-      return {
-        nextByte: totalSize,
-        completedResponse: response,
-      }
-    }
-
-    if (response.statusCode !== 308) {
-      return { nextByte: 0 }
-    }
-
-    const rangeHeader = response.headers.range
-    const rangeValue = Array.isArray(rangeHeader) ? rangeHeader[0] : rangeHeader
-    const rangeMatch = typeof rangeValue === 'string' ? /bytes=0-(\d+)/i.exec(rangeValue) : null
-
-    if (!rangeMatch) {
-      return { nextByte: 0 }
-    }
-
-    const uploadedLastByte = Number.parseInt(rangeMatch[1], 10)
-    if (!Number.isFinite(uploadedLastByte)) {
-      return { nextByte: 0 }
-    }
-
-    return {
-      nextByte: Math.max(0, Math.min(uploadedLastByte + 1, totalSize)),
-    }
-  } catch {
-    return { nextByte: 0 }
-  }
-}
-
-const uploadToYouTube = async (
-  accessToken: string,
-  filePath: string,
-  details: {
-    title: string
-    description: string
-    privacy: YouTubePrivacy
-    tags: string[]
-  }
-): Promise<{ videoId: string; videoUrl: string }> => {
-  const fileStats = await stat(filePath)
-  const metadataBody = JSON.stringify({
-    snippet: {
-      title: details.title.slice(0, 100),
-      description: details.description.slice(0, 5000),
-      tags: details.tags,
-      categoryId: '20',
-    },
-    status: {
-      privacyStatus: details.privacy,
-    },
-  })
-
-  const initResponse = await performHttpRequest(
-    'POST',
-    'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status',
-    {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json; charset=UTF-8',
-      'Content-Length': Buffer.byteLength(metadataBody),
-      'X-Upload-Content-Type': 'video/mp4',
-      'X-Upload-Content-Length': fileStats.size,
-    },
-    metadataBody
-  )
-
-  const locationHeader = initResponse.headers.location
-  const uploadUrl = Array.isArray(locationHeader) ? locationHeader[0] : locationHeader
-
-  if (initResponse.statusCode < 200 || initResponse.statusCode >= 300 || !uploadUrl) {
-    throw new Error(
-      `Failed to initialize YouTube upload (${initResponse.statusCode}): ${initResponse.body}`
-    )
-  }
-
-  let uploadResponse: HttpTextResponse | null = null
-  let resumeStartByte = 0
-  const maxUploadAttempts = 4
-
-  for (let attempt = 1; attempt <= maxUploadAttempts; attempt += 1) {
-    try {
-      uploadResponse = await uploadFileToUrl(
-        uploadUrl,
-        filePath,
-        {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'video/mp4',
-        },
-        10 * 60_000,
-        resumeStartByte
-      )
-    } catch (error) {
-      if (attempt >= maxUploadAttempts) {
-        throw error
-      }
-
-      const resumeState = await queryYouTubeUploadResumeState(
-        uploadUrl,
-        accessToken,
-        fileStats.size
-      )
-      if (resumeState.completedResponse) {
-        uploadResponse = resumeState.completedResponse
-        break
-      }
-
-      if (resumeState.nextByte >= fileStats.size) {
-        throw new Error(
-          'YouTube upload session reports completion without returning a final response. Please retry the upload.'
-        )
-      }
-
-      if (resumeState.nextByte > 0) {
-        resumeStartByte = resumeState.nextByte
-      }
-
-      const retryDelayMs = getYouTubeUploadRetryDelayMs(attempt)
-      await new Promise(resolve => setTimeout(resolve, retryDelayMs))
-      continue
-    }
-
-    if (uploadResponse.statusCode >= 200 && uploadResponse.statusCode < 300) {
-      break
-    }
-
-    if (
-      !isRetryableYouTubeUploadStatus(uploadResponse.statusCode) ||
-      attempt >= maxUploadAttempts
-    ) {
-      throw new Error(
-        `Failed to upload to YouTube (${uploadResponse.statusCode}): ${uploadResponse.body}`
-      )
-    }
-
-    const resumeState = await queryYouTubeUploadResumeState(uploadUrl, accessToken, fileStats.size)
-    if (resumeState.completedResponse) {
-      uploadResponse = resumeState.completedResponse
-      break
-    }
-
-    if (resumeState.nextByte >= fileStats.size) {
-      throw new Error(
-        'YouTube upload session reports completion without returning a final response. Please retry the upload.'
-      )
-    }
-
-    if (resumeState.nextByte > 0) {
-      resumeStartByte = resumeState.nextByte
-    }
-
-    const retryDelayMs = getYouTubeUploadRetryDelayMs(attempt)
-    await new Promise(resolve => setTimeout(resolve, retryDelayMs))
-  }
-
-  if (!uploadResponse) {
-    throw new Error('YouTube upload failed before receiving a server response.')
-  }
-
-  if (uploadResponse.statusCode < 200 || uploadResponse.statusCode >= 300) {
-    throw new Error(
-      `Failed to upload to YouTube (${uploadResponse.statusCode}): ${uploadResponse.body}`
-    )
-  }
-
-  const uploadPayload = parseJsonSafe<{ id?: string }>(uploadResponse.body)
-  if (!uploadPayload?.id) {
-    throw new Error('YouTube upload completed but no video ID was returned')
-  }
-
-  return {
-    videoId: uploadPayload.id,
-    videoUrl: `https://www.youtube.com/watch?v=${uploadPayload.id}`,
   }
 }
 
@@ -3503,12 +2371,13 @@ async function createExportPreviewWindow(filePath: string) {
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
       webSecurity: true,
       preload: join(__dirname, 'exportPreviewPreload.js'),
     },
   })
 
-  // Remove menu bar from popup
+  restrictNavigation(exportPreviewWindow)
   exportPreviewWindow.setMenu(null)
 
   // Handle preview window crashes
@@ -3518,28 +2387,23 @@ async function createExportPreviewWindow(filePath: string) {
     exportPreviewWindow = null
   })
 
-  // Convert file path to clipvault protocol URL
-  const filename = safeFilePath.split('\\').pop() || ''
-  // Use 'exported' protocol for files in exported-clips directory
-  const isExported = safeFilePath.includes('exported-clips')
-  const videoUrl = `clipvault://${isExported ? 'exported' : 'clip'}/${encodeURIComponent(filename)}`
-  const escapedFilePath = safeFilePath
-    .replace(/\\/g, '\\\\')
-    .replace(/'/g, "\\'")
-    .replace(/\r/g, '\\r')
-    .replace(/\n/g, '\\n')
-
   const htmlContent = renderHtmlTemplate(exportPreviewTemplate, {
-    VIDEO_URL: videoUrl,
-    ESCAPED_FILE_PATH: escapedFilePath,
+    VIDEO_URL: 'clipvault://exported/' + encodeURIComponent(basename(safeFilePath)),
+    FILE_PATH: encodeURIComponent(safeFilePath),
   })
 
-  exportPreviewWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(htmlContent))
-
-  exportPreviewWindow.on('closed', () => {
-    exportPreviewWindow = null
+  const preview = exportPreviewWindow
+  preview.on('closed', () => {
+    if (exportPreviewWindow === preview) exportPreviewWindow = null
   })
+  await preview.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(htmlContent))
 }
+
+ipcMain.on('export:copyPath', async (event, data: unknown) => {
+  if (!exportPreviewWindow || event.sender !== exportPreviewWindow.webContents) return
+  const result = await validateExportSharePath(typeof data === 'string' ? data : '')
+  if (result.valid) clipboard.writeText(result.filePath)
+})
 
 ipcMain.on('export:startDrag', async (event, data: unknown) => {
   if (!exportPreviewWindow || event.sender !== exportPreviewWindow.webContents) {
@@ -3583,424 +2447,6 @@ ipcMain.on('export:openFolder', async (event, data: unknown) => {
   const folderPath = dirname(pathValidation.filePath)
   void shell.openPath(folderPath)
 })
-
-ipcMain.handle('system:openExternal', async (_, targetUrl: string) => {
-  const validation = validateExternalUrl(targetUrl)
-  if (!validation.valid) {
-    return {
-      success: false,
-      error: validation.error,
-    }
-  }
-
-  try {
-    await shell.openExternal(validation.url)
-    return { success: true }
-  } catch (error) {
-    return { success: false, error: String(error) }
-  }
-})
-
-ipcMain.handle('social:discord:testWebhook', async (_, webhookUrl: string) => {
-  try {
-    const sanitizedWebhook = webhookUrl.trim()
-    if (!sanitizedWebhook) {
-      return { success: false, error: 'Webhook URL is required' }
-    }
-
-    if (!isValidDiscordWebhookUrl(sanitizedWebhook)) {
-      return {
-        success: false,
-        error: 'Enter a valid Discord webhook URL (https://discord.com/api/webhooks/...)',
-      }
-    }
-
-    const url = new URL(sanitizedWebhook)
-    url.searchParams.set('wait', 'true')
-    const body = JSON.stringify({
-      content: 'ClipVault test message: webhook connected successfully.',
-    })
-
-    const response = await performHttpRequest(
-      'POST',
-      url.toString(),
-      {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(body),
-      },
-      body
-    )
-
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      return {
-        success: false,
-        error: `Discord webhook test failed (${response.statusCode}): ${response.body}`,
-      }
-    }
-
-    return { success: true }
-  } catch (error) {
-    return { success: false, error: String(error) }
-  }
-})
-
-ipcMain.handle('social:youtube:getProviderInfo', async () => {
-  try {
-    const settings = await readNormalizedSettings()
-    const info = getYouTubeProviderInfo(settings)
-    return {
-      success: true,
-      ...info,
-    }
-  } catch (error) {
-    return {
-      success: false,
-      error: String(error),
-      managedAvailable: false,
-      activeMode: 'custom' as const,
-      recommendedMode: 'custom' as const,
-    }
-  }
-})
-
-ipcMain.handle(
-  'social:youtube:startDeviceAuth',
-  async (_, params: { mode?: YouTubeAuthMode; clientId?: string; clientSecret?: string } = {}) => {
-    try {
-      const settings = await readNormalizedSettings()
-      const credentials = resolveYouTubeCredentials(settings, params.mode, {
-        clientId: params.clientId,
-        clientSecret: params.clientSecret,
-      })
-
-      const body = encodeFormBody({
-        client_id: credentials.clientId,
-        scope:
-          'https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly',
-      })
-
-      const response = await performHttpRequest(
-        'POST',
-        'https://oauth2.googleapis.com/device/code',
-        {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          'Content-Length': Buffer.byteLength(body),
-        },
-        body
-      )
-
-      const payload = parseJsonSafe<{
-        device_code?: string
-        user_code?: string
-        verification_uri?: string
-        verification_url?: string
-        expires_in?: number
-        interval?: number
-        error?: string
-        error_description?: string
-      }>(response.body)
-
-      if (response.statusCode < 200 || response.statusCode >= 300 || !payload?.device_code) {
-        return {
-          success: false,
-          error:
-            payload?.error_description ||
-            payload?.error ||
-            `Failed to start YouTube auth (${response.statusCode})`,
-        }
-      }
-
-      const sessionExpiresAt = Date.now() + (payload.expires_in || 1800) * 1000
-
-      youtubeDeviceAuthSessions.set(payload.device_code, {
-        mode: credentials.mode,
-        clientId: credentials.clientId,
-        clientSecret: credentials.clientSecret,
-        expiresAt: sessionExpiresAt,
-      })
-      scheduleYouTubeDeviceAuthSessionCleanup(payload.device_code, sessionExpiresAt)
-
-      return {
-        success: true,
-        mode: credentials.mode,
-        deviceCode: payload.device_code,
-        userCode: payload.user_code,
-        verificationUrl:
-          payload.verification_url || payload.verification_uri || 'https://google.com/device',
-        expiresInSeconds: payload.expires_in || 1800,
-        intervalSeconds: payload.interval || 5,
-      }
-    } catch (error) {
-      return {
-        success: false,
-        error: String(error),
-      }
-    }
-  }
-)
-
-ipcMain.handle('social:youtube:pollDeviceAuth', async (_, params: { deviceCode: string }) => {
-  try {
-    const deviceCode = params.deviceCode.trim()
-
-    if (!deviceCode) {
-      return {
-        success: false,
-        error: 'Device code is required.',
-      }
-    }
-
-    const authSession = youtubeDeviceAuthSessions.get(deviceCode)
-    if (!authSession) {
-      return {
-        success: false,
-        error: 'YouTube authorization session not found. Start connect again.',
-      }
-    }
-
-    if (Date.now() > authSession.expiresAt) {
-      removeYouTubeDeviceAuthSession(deviceCode)
-      return {
-        success: false,
-        error: 'YouTube authorization expired. Start connect again.',
-      }
-    }
-
-    const body = encodeFormBody({
-      client_id: authSession.clientId,
-      client_secret: authSession.clientSecret,
-      device_code: deviceCode,
-      grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-    })
-
-    const response = await performHttpRequest(
-      'POST',
-      'https://oauth2.googleapis.com/token',
-      {
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'Content-Length': Buffer.byteLength(body),
-      },
-      body
-    )
-
-    const payload = parseJsonSafe<YouTubeTokenResponse>(response.body)
-
-    if (payload?.error === 'authorization_pending') {
-      return { success: false, pending: true }
-    }
-
-    if (payload?.error === 'slow_down') {
-      return { success: false, pending: true, intervalSeconds: 10 }
-    }
-
-    if (payload?.error) {
-      removeYouTubeDeviceAuthSession(deviceCode)
-      return {
-        success: false,
-        error: payload.error_description || payload.error,
-      }
-    }
-
-    if (!payload?.access_token) {
-      removeYouTubeDeviceAuthSession(deviceCode)
-      return {
-        success: false,
-        error: 'No access token returned from YouTube OAuth.',
-      }
-    }
-
-    if (!payload.refresh_token) {
-      removeYouTubeDeviceAuthSession(deviceCode)
-      return {
-        success: false,
-        error:
-          'No refresh token returned from YouTube OAuth. Revoke ClipVault access in Google Account and try connecting again.',
-      }
-    }
-
-    const channel = await fetchYouTubeChannel(payload.access_token)
-    const settings = await readNormalizedSettings()
-    settings.social.youtube.auth_mode = authSession.mode
-    if (authSession.mode === 'custom') {
-      settings.social.youtube.client_id = authSession.clientId
-      settings.social.youtube.client_secret = authSession.clientSecret
-    }
-    settings.social.youtube.access_token = payload.access_token
-    settings.social.youtube.refresh_token = payload.refresh_token
-    settings.social.youtube.token_expiry = Date.now() + (payload.expires_in || 3600) * 1000
-    settings.social.youtube.channel_id = channel.channelId
-    settings.social.youtube.channel_title = channel.channelTitle
-
-    await persistNormalizedSettings(settings)
-    removeYouTubeDeviceAuthSession(deviceCode)
-
-    return {
-      success: true,
-      mode: authSession.mode,
-      channelId: channel.channelId,
-      channelTitle: channel.channelTitle,
-    }
-  } catch (error) {
-    return {
-      success: false,
-      error: String(error),
-    }
-  }
-})
-
-ipcMain.handle('social:youtube:disconnect', async () => {
-  try {
-    youtubeDeviceAuthSessions.clear()
-    for (const cleanupTimer of youtubeDeviceAuthSessionCleanupTimers.values()) {
-      clearTimeout(cleanupTimer)
-    }
-    youtubeDeviceAuthSessionCleanupTimers.clear()
-    const settings = await readNormalizedSettings()
-    settings.social.youtube.access_token = ''
-    settings.social.youtube.refresh_token = ''
-    settings.social.youtube.token_expiry = 0
-    settings.social.youtube.channel_id = ''
-    settings.social.youtube.channel_title = ''
-    await persistNormalizedSettings(settings)
-
-    return {
-      success: true,
-    }
-  } catch (error) {
-    return {
-      success: false,
-      error: String(error),
-    }
-  }
-})
-
-ipcMain.handle('social:shareDiscord', async (_, params: { filePath: string; message?: string }) => {
-  try {
-    const pathValidation = await validateExportSharePath(params?.filePath)
-    if (!pathValidation.valid) {
-      return {
-        success: false,
-        error: pathValidation.error,
-      }
-    }
-
-    if (!existsSync(pathValidation.filePath)) {
-      return {
-        success: false,
-        error: 'Export file not found.',
-      }
-    }
-
-    const settings = await readNormalizedSettings()
-    const webhookUrl = settings.social.discord.webhook_url
-    if (!webhookUrl) {
-      return {
-        success: false,
-        error: 'Discord webhook is not configured. Add it in Settings > Social Sharing.',
-      }
-    }
-
-    if (!isValidDiscordWebhookUrl(webhookUrl)) {
-      return {
-        success: false,
-        error: 'Configured Discord webhook URL is invalid. Update it in Settings.',
-      }
-    }
-
-    const context = getShareTemplateContext(pathValidation.filePath)
-    const defaultMessage = renderShareTemplate(
-      settings.social.discord.default_message_template,
-      context
-    )
-    const finalMessage =
-      (typeof params.message === 'string' && params.message.trim()) ||
-      defaultMessage ||
-      `New clip from ClipVault: ${context.clip_name}`
-
-    const upload = await uploadToDiscord(webhookUrl, pathValidation.filePath, finalMessage)
-    return {
-      success: true,
-      ...upload,
-    }
-  } catch (error) {
-    return {
-      success: false,
-      error: String(error),
-    }
-  }
-})
-
-ipcMain.handle(
-  'social:shareYouTube',
-  async (
-    _,
-    params: {
-      filePath: string
-      title?: string
-      description?: string
-      privacy?: YouTubePrivacy
-      tags?: string[]
-    }
-  ) => {
-    try {
-      const pathValidation = await validateExportSharePath(params?.filePath)
-      if (!pathValidation.valid) {
-        return {
-          success: false,
-          error: pathValidation.error,
-        }
-      }
-
-      if (!existsSync(pathValidation.filePath)) {
-        return {
-          success: false,
-          error: 'Export file not found.',
-        }
-      }
-
-      const { accessToken, settings } = await ensureYouTubeAccessToken()
-      const context = getShareTemplateContext(pathValidation.filePath)
-
-      const defaultTitle = renderShareTemplate(
-        settings.social.youtube.default_title_template,
-        context
-      )
-      const defaultDescription = settings.social.youtube.default_description
-      const rawPrivacy = params.privacy || settings.social.youtube.default_privacy
-      const allowedPrivacy: YouTubePrivacy[] = ['private', 'unlisted', 'public']
-      const privacy: YouTubePrivacy = allowedPrivacy.includes(rawPrivacy as YouTubePrivacy)
-        ? (rawPrivacy as YouTubePrivacy)
-        : 'unlisted'
-
-      const tagsInput = Array.isArray(params.tags)
-        ? params.tags
-        : settings.social.youtube.default_tags
-      const tags = tagsInput
-        .filter((tag): tag is string => typeof tag === 'string')
-        .map(tag => tag.trim())
-        .filter(Boolean)
-        .slice(0, 15)
-
-      const upload = await uploadToYouTube(accessToken, pathValidation.filePath, {
-        title: (params.title || defaultTitle || context.clip_name).trim(),
-        description: (params.description || defaultDescription || '').trim(),
-        privacy,
-        tags,
-      })
-
-      return {
-        success: true,
-        videoId: upload.videoId,
-        videoUrl: upload.videoUrl,
-      }
-    } catch (error) {
-      return {
-        success: false,
-        error: String(error),
-      }
-    }
-  }
-)
 
 // IPC handler to show export preview
 ipcMain.handle('export:showPreview', async (_, filePath: string) => {
@@ -4301,7 +2747,7 @@ ipcMain.handle(
   ) => {
     try {
       const {
-        clipPath,
+        clipPath: source,
         exportFilename,
         trimStart,
         trimEnd,
@@ -4322,6 +2768,14 @@ ipcMain.handle(
       if (!Number.isFinite(trimStart) || !Number.isFinite(trimEnd) || duration <= 0) {
         throw new Error(`Invalid export range: ${trimStart} - ${trimEnd}`)
       }
+
+      const root = getClipsPath()
+      const clipPath = recordingPath(root, source)
+      const exportedClipsPath = join(root, 'exported-clips')
+      const outputPath = mp4Path(exportedClipsPath, exportFilename)
+      await recordingStats(clipPath)
+      await ensureLibraryFolder(exportedClipsPath)
+      if (await existingFile(outputPath)) throw new Error('Export already exists.')
 
       // Probe the audio streams so we never map one that is missing, and the picture size
       const streams = await new Promise<ffmpeg.FfprobeStream[]>(resolveProbe => {
@@ -4359,15 +2813,6 @@ ipcMain.handle(
                 ? [{ streamIndex: 1, volume: Math.max(0, Math.min(2, vol2)) }]
                 : []),
             ]
-
-      // Create exported-clips directory if it doesn't exist
-      const exportedClipsPath = join(getClipsPath(), 'exported-clips')
-      if (!existsSync(exportedClipsPath)) {
-        await mkdir(exportedClipsPath, { recursive: true })
-      }
-
-      // Build full output path
-      const outputPath = join(exportedClipsPath, exportFilename)
 
       const hasAudio = requestedAudioTracks.length > 0
       const targetSizeBytes =
@@ -4411,23 +2856,12 @@ ipcMain.handle(
             ])
             .duration(sample?.length ?? duration)
 
-          // Build video filter chain for fps/resolution changes
-          const videoFilters: string[] = []
-          if (exportFps || shape.fps < requestedShape.fps) {
-            videoFilters.push(`fps=${shape.fps}`)
-          }
-          if (exportResolution) {
-            const [w, h] = exportResolution.split('x')
-            if (w && h && !isNaN(Number(w)) && !isNaN(Number(h))) {
-              videoFilters.push(
-                `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2`
-              )
-            }
-          }
-          if (shape.height < requestedShape.height) {
-            videoFilters.push(`scale=-2:${shape.height}`)
-          }
-
+          const videoFilters = exportVideoFilters(
+            requestedShape,
+            shape,
+            exportResolution,
+            exportFps
+          )
           const hasVideoFilters = videoFilters.length > 0
           const needsMultiAudioMix = requestedAudioTracks.length >= 2
 
@@ -4511,9 +2945,11 @@ ipcMain.handle(
               runBelowOthers(command)
             })
             .on('progress', progress => {
-              if (mainWindow && progress.percent && !sample) {
-                mainWindow.webContents.send('export:progress', { percent: progress.percent })
-              }
+              if (!sample)
+                sendToMain('export:progress', {
+                  exportFilename,
+                  percent: exportPercent(progress.timemark, duration, progress.percent),
+                })
             })
             .on('end', () => {
               resolve()
@@ -4664,7 +3100,7 @@ ipcMain.handle(
           .outputOptions(['-map 0', '-c copy', '-avoid_negative_ts make_zero'])
           .on('progress', progress => {
             if (mainWindow && progress.percent) {
-              mainWindow.webContents.send('trim:progress', { percent: progress.percent })
+              sendToMain('trim:progress', { percent: progress.percent })
             }
           })
           .on('end', () => resolve())
@@ -4757,7 +3193,7 @@ ipcMain.handle(
 
       // Notify renderer to refresh this clip in the Library
       if (mainWindow) {
-        mainWindow.webContents.send('clip:trimmed', { clipId, filename: basename(clipPath) })
+        sendToMain('clip:trimmed', { clipId, filename: basename(clipPath) })
       }
 
       return { success: true, newDuration, warning }
@@ -4789,34 +3225,6 @@ ipcMain.handle(
     }
   }
 )
-
-// Clean up orphaned cache files (thumbnails/audio for clips that no longer exist)
-ipcMain.handle('cleanup:orphans', async () => {
-  try {
-    console.log('[Main] Cleaning up orphaned cache files...')
-    const result = await cleanupOrphanedCache(getClipsPath(), thumbnailsPath)
-    return result
-  } catch (error) {
-    console.error('Failed to cleanup orphans:', error)
-    return { deletedCount: 0, errors: [String(error)] }
-  }
-})
-
-// Get cache storage statistics
-ipcMain.handle('cleanup:stats', async () => {
-  try {
-    const stats = await getCacheStats(thumbnailsPath)
-    return {
-      ...stats,
-      thumbnailSizeFormatted: formatBytes(stats.thumbnailSize),
-      audioSizeFormatted: formatBytes(stats.audioSize),
-      totalSizeFormatted: formatBytes(stats.totalSize),
-    }
-  } catch (error) {
-    console.error('Failed to get cache stats:', error)
-    return null
-  }
-})
 
 // Older versions registered this window instead of the recorder, or lost the
 // entry during an upgrade. Never registers a development build or a portable
@@ -4889,7 +3297,8 @@ app.whenReady().then(async () => {
   })
 
   void ensureRecorder()
-  watchRecorderStatus(status => mainWindow?.webContents.send('recorder:status', status))
+  const stopStatus = watchRecorderStatus(status => sendToMain('recorder:status', status))
+  app.once('before-quit', stopStatus)
   await createWindow().catch(err => {
     console.error('Failed to create window:', err)
   })
@@ -4924,55 +3333,15 @@ app.whenReady().then(async () => {
       )
 
       // Pre-generate thumbnails in background
-      preGenerateThumbnails()
+      void preGenerateThumbnails()
 
-      // Clean up old .clipvault.json files from clips folder (move to clips-metadata)
-      console.log('[Main] Migrating old metadata files to clips-metadata folder...')
-      try {
-        const clipsDir = getClipsPath()
-        if (existsSync(clipsDir)) {
-          const files = await readdir(clipsDir)
-          const oldMetadataFiles = files.filter(f => f.endsWith('.clipvault.json'))
-
-          for (const oldFile of oldMetadataFiles) {
-            const oldPath = join(clipsDir, oldFile)
-            const clipId = oldFile.replace('.clipvault.json', '')
-
-            // Read old content
-            try {
-              const content = await readFile(oldPath, 'utf-8')
-              const metadata = JSON.parse(content)
-
-              // Check if new location already has data
-              const newPath = join(clipsDir, 'clips-metadata', `${clipId}.json`)
-              let existingData = null
-              if (existsSync(newPath)) {
-                existingData = JSON.parse(await readFile(newPath, 'utf-8'))
-              }
-
-              // Merge: old data takes precedence
-              const mergedData = { ...existingData, ...metadata }
-
-              // Write to new location
-              const metadataDir = join(clipsDir, 'clips-metadata')
-              if (!existsSync(metadataDir)) {
-                await mkdir(metadataDir, { recursive: true })
-              }
-              await writeFile(newPath, JSON.stringify(mergedData, null, 2), 'utf-8')
-
-              // Delete old file
-              await fsUnlinkAsync(oldPath)
-              console.log(`[Main] Migrated ${oldFile} -> clips-metadata/${clipId}.json`)
-            } catch (e) {
-              console.error(`[Main] Failed to migrate ${oldFile}:`, e)
-            }
-          }
-          if (oldMetadataFiles.length > 0) {
-            console.log(`[Main] Migrated ${oldMetadataFiles.length} metadata files`)
-          }
+      for (const filename of clipNames) {
+        if (!filename.endsWith('.clipvault.json')) continue
+        try {
+          await migrateMetadata(clipsPath, filename)
+        } catch (error) {
+          console.error('[Main] Failed to migrate', filename, error)
         }
-      } catch (e) {
-        console.error('[Main] Failed to migrate old metadata files:', e)
       }
     } catch (error) {
       console.error('[Main] Failed to run startup cleanup:', error)
@@ -4981,7 +3350,7 @@ app.whenReady().then(async () => {
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow()
+      void createWindow()
     }
   })
 })

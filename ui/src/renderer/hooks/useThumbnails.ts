@@ -20,7 +20,6 @@ interface UseThumbnailsReturn {
 
 const cache = createBatchedCache<ThumbnailCache>({})
 const pending = new Map<string, Set<number>>()
-const globalFailedSet = new Set<string>()
 let initialLoad: Promise<void> | undefined
 let initialized = false
 const invalidatedDuringLoad = new Set<string>()
@@ -95,12 +94,10 @@ export const useThumbnails = (): UseThumbnailsReturn => {
         if (pending.get(clipId) !== cuts) return undefined
         const url = refresh ? `${generatedUrl}?v=${Date.now()}` : generatedUrl
         cache.values[clipId] = { ...cache.values[clipId], [cutMs]: url }
-        globalFailedSet.delete(clipId)
         cache.publish()
         return url
       } catch (err) {
         console.error(`[Thumbnails] Failed to generate for ${clipId}:`, err)
-        if (pending.get(clipId) === cuts) globalFailedSet.add(clipId)
         return undefined
       } finally {
         cuts.delete(cutMs)
@@ -111,14 +108,4 @@ export const useThumbnails = (): UseThumbnailsReturn => {
   )
 
   return { thumbnails, generateThumbnail, isLoading }
-}
-
-// Check if a thumbnail has failed and can be retried
-export const hasThumbnailFailed = (clipId: string): boolean => {
-  return globalFailedSet.has(clipId) && !cache.values[clipId]
-}
-
-// Retry a failed thumbnail
-export const retryThumbnail = (clipId: string): void => {
-  globalFailedSet.delete(clipId)
 }

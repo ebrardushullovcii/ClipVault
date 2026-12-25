@@ -588,7 +588,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
           )}
           <button
             onClick={handleReset}
-            disabled={!hasChanges || saving}
+            disabled={!hasChanges || saving || isSettingStartup}
             className="flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-medium text-text-secondary transition-colors hover:bg-background-tertiary disabled:opacity-50"
           >
             <RotateCcw className="h-4 w-4" />
@@ -596,7 +596,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
           </button>
           <button
             onClick={handleSave}
-            disabled={!hasChanges || saving}
+            disabled={!hasChanges || saving || isSettingStartup}
             className="flex items-center gap-2 rounded-lg bg-accent-primary px-4 py-2 text-sm font-medium text-background-primary transition-colors hover:bg-accent-hover disabled:opacity-50"
           >
             <Save className="h-4 w-4" />
@@ -1566,45 +1566,23 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
                   role="switch"
                   aria-checked={!!settings.ui?.start_with_windows}
                   aria-label="Start with Windows"
-                  disabled={isSettingStartup}
+                  disabled={isSettingStartup || saving}
                   onClick={async () => {
-                    if (!settings || isSettingStartup) return
-                    const newValue = !settings.ui?.start_with_windows
-                    const previousStartupValue = settings.ui?.start_with_windows
-                    setSettings(prev =>
-                      prev
-                        ? { ...prev, ui: { ...(prev.ui || {}), start_with_windows: newValue } }
-                        : null
-                    )
+                    if (isSettingStartup || saving) return
+                    const enabled = !settings.ui?.start_with_windows
+                    const update = (prev: AppSettings | null) =>
+                      prev && { ...prev, ui: { ...prev.ui, start_with_windows: enabled } }
                     setIsSettingStartup(true)
+                    setError(null)
                     try {
-                      const result = await window.electronAPI.setStartup(newValue)
+                      const result = await window.electronAPI.setStartup(enabled)
                       if (!result.success) {
-                        setSettings(prev =>
-                          prev
-                            ? {
-                                ...prev,
-                                ui: {
-                                  ...(prev.ui || {}),
-                                  start_with_windows: previousStartupValue,
-                                },
-                              }
-                            : prev
-                        )
                         setError(result.error || 'Failed to update startup setting')
+                        return
                       }
+                      setSettings(update)
+                      setOriginalSettings(update)
                     } catch (error) {
-                      setSettings(prev =>
-                        prev
-                          ? {
-                              ...prev,
-                              ui: {
-                                ...(prev.ui || {}),
-                                start_with_windows: previousStartupValue,
-                              },
-                            }
-                          : prev
-                      )
                       setError('Failed to update startup setting')
                       console.error('Failed to set startup:', error)
                     } finally {

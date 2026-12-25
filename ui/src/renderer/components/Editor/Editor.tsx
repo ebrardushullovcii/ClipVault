@@ -649,6 +649,19 @@ export const Editor: FC<EditorProps> = ({
     return () => document.removeEventListener('click', handleClickOutside)
   }, [showSizeDropdown])
 
+  const activeExport = useRef<string | null>(null)
+  useEffect(
+    () =>
+      window.electronAPI.on('export:progress', data => {
+        const progress = data as { percent?: number; exportFilename?: string } | null
+        if (!activeExport.current || progress?.exportFilename !== activeExport.current) return
+        if (typeof progress.percent === 'number' && Number.isFinite(progress.percent)) {
+          setExportProgress(Math.max(0, Math.min(100, progress.percent)))
+        }
+      }),
+    []
+  )
+
   // Listen for trim progress events
   useEffect(() => {
     const unsubscribe = window.electronAPI.on('trim:progress', (data: unknown) => {
@@ -1391,7 +1404,7 @@ export const Editor: FC<EditorProps> = ({
 
   // Handle export
   const handleExport = useCallback(async () => {
-    if (!window.electronAPI?.dialog?.save || !window.electronAPI?.editor?.exportClip) {
+    if (!window.electronAPI?.editor?.exportClip) {
       console.error('Export API not available')
       return
     }
@@ -1402,7 +1415,6 @@ export const Editor: FC<EditorProps> = ({
     setExportNotice(null)
 
     try {
-      // Open save dialog
       // Generate unique filename with timestamp
       const timestamp = new Date().toISOString().split(':').join('-').replace('.', '-').slice(0, 19)
       const baseFilename = clip.filename.replace('.mp4', '')
@@ -1417,6 +1429,7 @@ export const Editor: FC<EditorProps> = ({
       }))
 
       // Export to fixed location: ClipVault/exported-clips/
+      activeExport.current = exportFilename
       const exportResult = await window.electronAPI.editor.exportClip({
         clipPath: clip.path,
         exportFilename,
@@ -1434,6 +1447,7 @@ export const Editor: FC<EditorProps> = ({
       })
 
       if (exportResult.success) {
+        setExportProgress(100)
         setExportStatus('success')
         setExportNotice(exportResult.notice ?? null)
         // Pause editor playback before showing preview
@@ -1466,6 +1480,8 @@ export const Editor: FC<EditorProps> = ({
         setExportProgress(0)
         setExportStatus('idle')
       }, 3000)
+    } finally {
+      activeExport.current = null
     }
   }, [
     clip.path,

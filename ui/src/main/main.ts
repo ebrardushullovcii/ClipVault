@@ -10,6 +10,7 @@ import {
   Rectangle,
   screen,
   clipboard,
+  safeStorage,
 } from 'electron'
 import { dirname, join, basename, resolve, relative, isAbsolute } from 'path'
 import { pathToFileURL } from 'url'
@@ -167,6 +168,7 @@ ipcMain.handle = (channel, listener) =>
       !mainWindow ||
       mainWindow.isDestroyed() ||
       event.sender !== mainWindow.webContents ||
+      !event.senderFrame ||
       event.senderFrame !== event.sender.mainFrame
     ) {
       throw new Error('Rejected IPC from an unexpected frame.')
@@ -947,6 +949,73 @@ const getConfigDir = (): string => {
   return join(appDataPath, 'ClipVault')
 }
 
+async function replaceSettingsFile(path: string, value: object) {
+  const partial = path + '.partial'
+  await writeFile(partial, JSON.stringify(value, null, 2), { encoding: 'utf-8', flush: true })
+  await rename(partial, path)
+}
+
+// Keep older builds' secure file readable without exposing sharing credentials to the UI.
+async function migrateLegacyCredentials() {
+  const settingsPath = getSettingsPath()
+  const fields = [
+    ['client_secret', 'clientSecret'],
+    ['refresh_token', 'refreshToken'],
+    ['access_token', 'accessToken'],
+  ] as const
+  const secrets = new Map<string, string>()
+  const updates = new Map<string, object>()
+  for (const path of [settingsPath, settingsPath + '.backup']) {
+    const settings = await readSettingsFile(path)
+    if (!settings) continue
+    const social = settings.social
+    if (!social || typeof social !== 'object' || !('youtube' in social)) continue
+    if (!social.youtube || typeof social.youtube !== 'object') continue
+    const youtube = social.youtube as Record<string, unknown>
+    for (const [key, secureKey] of fields) {
+      const value = youtube[key]
+      if (typeof value !== 'string' || !value) continue
+      if (!secrets.has(secureKey)) secrets.set(secureKey, value)
+      delete youtube[key]
+      updates.set(path, settings)
+    }
+  }
+  if (!updates.size) return
+  if (!safeStorage.isEncryptionAvailable()) throw new Error('Secure storage unavailable.')
+
+  const securePath = join(getConfigDir(), 'settings.secure.json')
+  const secure: Record<string, unknown> = existsSync(securePath)
+    ? JSON.parse(await readFile(securePath, 'utf-8'))
+    : { version: 1, provider: 'youtube' }
+  if (secure.version !== 1 || secure.provider !== 'youtube')
+    throw new Error('Unknown secure settings format.')
+  for (const [key, value] of secrets) {
+    // An existing encrypted token takes precedence over a stale plaintext backup.
+    const existing = secure[key]
+    if (
+      typeof existing === 'string' &&
+      existing &&
+      safeStorage.decryptString(Buffer.from(existing, 'base64'))
+    ) {
+      continue
+    }
+    secure[key] = safeStorage.encryptString(value).toString('base64')
+  }
+  await replaceSettingsFile(securePath, secure)
+  // Never remove the originals until every credential has been saved successfully.
+  for (const [path, settings] of updates) await replaceSettingsFile(path, settings)
+}
+
+async function tryMigrateLegacyCredentials() {
+  try {
+    await migrateLegacyCredentials()
+    return true
+  } catch {
+    console.warn('[Settings] Could not migrate legacy credentials. Will retry on save.')
+    return false
+  }
+}
+
 const persistNormalizedSettings = async (settings: NormalizedSettings): Promise<void> => {
   const configDir = getConfigDir()
   const settingsPath = getSettingsPath()
@@ -955,6 +1024,7 @@ const persistNormalizedSettings = async (settings: NormalizedSettings): Promise<
     await mkdir(configDir, { recursive: true })
   }
 
+  const canUpdateBackup = await tryMigrateLegacyCredentials()
   const previous = await readSettingsFile(settingsPath)
   const normalizedToPersist = normalizeSettings(settings, true)
   // Preserve opaque legacy settings on disk for downgrades, only from the existing file.
@@ -962,19 +1032,13 @@ const persistNormalizedSettings = async (settings: NormalizedSettings): Promise<
     previous && 'social' in previous
       ? { ...normalizedToPersist, social: previous.social }
       : normalizedToPersist
-  // Replace the file in one step and keep the last good one. A power cut in the
-  // middle must not cost anyone their settings.
-  const partialPath = `${settingsPath}.partial`
-  await writeFile(partialPath, JSON.stringify(persisted, null, 2), {
-    encoding: 'utf-8',
-    flush: true,
-  })
-  if (previous) {
+  // If secure storage failed, keep the original backup and avoid duplicating plaintext.
+  if (previous && canUpdateBackup) {
     await copyFile(settingsPath, `${settingsPath}.backup`).catch(error =>
       console.warn('[Settings] Could not keep a backup:', error)
     )
   }
-  await rename(partialPath, settingsPath)
+  await replaceSettingsFile(settingsPath, persisted)
 }
 
 const readSettingsFile = async (path: string): Promise<Record<string, unknown> | null> => {
@@ -2129,7 +2193,7 @@ const videoMetadataCache = new VideoMetadataCache(
 
 ipcMain.handle('clips:getVideoMetadata', async (_, videoPath: string) => {
   try {
-    const path = recordingPath(watchedClipsPath ?? getClipsPath(), videoPath)
+    const path = recordingPath(getClipsPath(), videoPath)
     return await videoMetadataCache.get(path, () => recordingStats(path))
   } catch (error) {
     console.error('Failed to get video metadata:', error)
@@ -2293,13 +2357,6 @@ const validateExportSharePath = async (
   }
 
   const exportedClipsRoot = resolve(getClipsPath(), 'exported-clips')
-  let resolvedPath: string
-  try {
-    resolvedPath = recordingPath(exportedClipsRoot, candidatePath)
-  } catch {
-    return { valid: false, error: 'Invalid export path.' }
-  }
-
   let canonicalExportedClipsRoot: string
   try {
     if (!(await lstat(exportedClipsRoot)).isDirectory()) throw new Error('Invalid export folder.')
@@ -2311,9 +2368,21 @@ const validateExportSharePath = async (
     }
   }
 
+  // The preview revalidates the canonical path, even when the library is under a junction.
+  let resolvedPath: string
+  try {
+    const root =
+      relative(exportedClipsRoot, dirname(candidatePath)) === ''
+        ? exportedClipsRoot
+        : canonicalExportedClipsRoot
+    resolvedPath = recordingPath(root, candidatePath)
+  } catch {
+    return { valid: false, error: 'Invalid export path.' }
+  }
+
   let canonicalCandidatePath: string
   try {
-    await recordingStats(resolvedPath)
+    if ((await recordingStats(resolvedPath)).nlink > 1) throw new Error('Invalid export link.')
     canonicalCandidatePath = await fsRealpath(resolvedPath)
   } catch {
     return {
@@ -2343,7 +2412,7 @@ const validateExportSharePath = async (
 }
 
 // Keep reference to export preview window
-let exportPreviewWindow: BrowserWindow | null = null
+let exportPreview: { window: BrowserWindow; filePath: string } | null = null
 let exportPreviewCreationQueue: Promise<void> = Promise.resolve()
 
 // Create export preview window
@@ -2355,12 +2424,9 @@ async function createExportPreviewWindow(filePath: string) {
 
   const safeFilePath = pathValidation.filePath
 
-  // Close existing preview window if open
-  if (exportPreviewWindow && !exportPreviewWindow.isDestroyed()) {
-    exportPreviewWindow.close()
-  }
+  if (exportPreview && !exportPreview.window.isDestroyed()) exportPreview.window.close()
 
-  exportPreviewWindow = new BrowserWindow({
+  const preview = new BrowserWindow({
     width: 980,
     height: 760,
     alwaysOnTop: true,
@@ -2377,75 +2443,59 @@ async function createExportPreviewWindow(filePath: string) {
     },
   })
 
-  restrictNavigation(exportPreviewWindow)
-  exportPreviewWindow.setMenu(null)
-
-  // Handle preview window crashes
-  exportPreviewWindow.webContents.on('render-process-gone', () => {
-    console.error('Preview window crashed')
-    exportPreviewWindow?.close()
-    exportPreviewWindow = null
+  exportPreview = { window: preview, filePath: safeFilePath }
+  restrictNavigation(preview)
+  preview.setMenu(null)
+  preview.webContents.on('render-process-gone', () => preview.close())
+  preview.on('closed', () => {
+    if (exportPreview?.window === preview) exportPreview = null
   })
 
   const htmlContent = renderHtmlTemplate(exportPreviewTemplate, {
     VIDEO_URL: 'clipvault://exported/' + encodeURIComponent(basename(safeFilePath)),
-    FILE_PATH: encodeURIComponent(safeFilePath),
-  })
-
-  const preview = exportPreviewWindow
-  preview.on('closed', () => {
-    if (exportPreviewWindow === preview) exportPreviewWindow = null
   })
   await preview.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(htmlContent))
 }
 
-ipcMain.on('export:copyPath', async (event, data: unknown) => {
-  if (!exportPreviewWindow || event.sender !== exportPreviewWindow.webContents) return
-  const result = await validateExportSharePath(typeof data === 'string' ? data : '')
-  if (result.valid) clipboard.writeText(result.filePath)
-})
-
-ipcMain.on('export:startDrag', async (event, data: unknown) => {
-  if (!exportPreviewWindow || event.sender !== exportPreviewWindow.webContents) {
-    return
-  }
-
-  const filePath = typeof data === 'string' ? data : ''
-  const pathValidation = await validateExportSharePath(filePath)
-  if (!pathValidation.valid) {
-    console.warn('Rejected export drag request:', pathValidation.error)
-    return
-  }
-
-  try {
-    let dragIcon: Electron.NativeImage | undefined
-    if (existsSync(dragIconPath)) {
-      dragIcon = nativeImage.createFromPath(dragIconPath)
+// Preview actions are separate from the editor's IPC and never accept a renderer-supplied path.
+function registerPreviewAction(
+  channel: string,
+  action: (filePath: string, sender: Electron.WebContents) => boolean | Promise<boolean>
+) {
+  registerHandler(channel, async event => {
+    const preview = exportPreview
+    if (
+      !preview ||
+      preview.window.isDestroyed() ||
+      event.sender !== preview.window.webContents ||
+      !event.senderFrame ||
+      event.senderFrame !== event.sender.mainFrame
+    ) {
+      return false
     }
 
-    event.sender.startDrag({
-      file: pathValidation.filePath,
-      icon: dragIcon || nativeImage.createEmpty(),
-    })
-  } catch (error) {
-    console.error('Error starting drag:', error)
-  }
+    const result = await validateExportSharePath(preview.filePath)
+    if (!result.valid || preview !== exportPreview || result.filePath !== preview.filePath)
+      return false
+    return action(result.filePath, event.sender)
+  })
+}
+
+registerPreviewAction('export:copyPath', filePath => {
+  clipboard.writeText(filePath)
+  return true
 })
 
-ipcMain.on('export:openFolder', async (event, data: unknown) => {
-  if (!exportPreviewWindow || event.sender !== exportPreviewWindow.webContents) {
-    return
-  }
+registerPreviewAction('export:startDrag', (filePath, sender) => {
+  const icon = existsSync(dragIconPath)
+    ? nativeImage.createFromPath(dragIconPath)
+    : nativeImage.createEmpty()
+  sender.startDrag({ file: filePath, icon })
+  return true
+})
 
-  const filePath = typeof data === 'string' ? data : ''
-  const pathValidation = await validateExportSharePath(filePath)
-  if (!pathValidation.valid) {
-    console.warn('Rejected open-folder request:', pathValidation.error)
-    return
-  }
-
-  const folderPath = dirname(pathValidation.filePath)
-  void shell.openPath(folderPath)
+registerPreviewAction('export:openFolder', async filePath => {
+  return (await shell.openPath(dirname(filePath))) === ''
 })
 
 // IPC handler to show export preview
@@ -3246,6 +3296,8 @@ app.whenReady().then(async () => {
   console.log('App is ready, creating window...')
 
   await repairSettings().catch(error => console.error('[Settings] Repair failed:', error))
+
+  await tryMigrateLegacyCredentials()
 
   if (isStartupMode) {
     await startRecorder(getBackendPaths().backendPath)

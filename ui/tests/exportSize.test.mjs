@@ -82,6 +82,10 @@ test('size retries scale once, retaining the chosen canvas and aspect ratio', ()
   )
   assert.deepEqual(exportVideoFilters(requested, smaller), ['scale=-2:720'])
   assert.deepEqual(exportVideoFilters(requested, requested), [])
+  assert.throws(
+    () => exportVideoFilters(requested, requested, '1920x1080x1'),
+    /Invalid export resolution/
+  )
   assert.deepEqual(exportVideoFilters(requested, { height: 1080, fps: 30 }), ['fps=30'])
 })
 
@@ -89,4 +93,6 @@ test('export progress uses trimmed duration, clamps and falls back for missing t
   assert.equal(exportPercent('00:00:02.50', 5, 1), 50)
   assert.equal(exportPercent('00:00:06.50', 5), 100)
   assert.equal(exportPercent('N/A', 5, 35), 35)
+  assert.equal(exportPercent('   ', 5, 35), 35)
+  assert.equal(exportPercent(undefined, 5, 35), 35)
 })

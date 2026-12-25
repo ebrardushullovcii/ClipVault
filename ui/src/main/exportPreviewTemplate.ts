@@ -20,7 +20,7 @@ export const exportPreviewTemplate = `<!DOCTYPE html>
     .btn-primary:hover { background: #22c55e; }
   </style>
 </head>
-<body data-path="{{FILE_PATH}}">
+<body>
   <video src="{{VIDEO_URL}}" controls autoplay></video>
   <div class="drag-hint" id="dragHint" draggable="true">
     <div class="file-icon">📹</div>

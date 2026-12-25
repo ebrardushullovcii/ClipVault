@@ -1078,7 +1078,7 @@ export const Library: React.FC<LibraryProps> = ({
         .split(':')
         .join('')
         .replace('.', '')
-        .slice(0, 15)
+        .slice(0, -1)
       const exportFilename = `${baseFilename}_export_${timestamp}.mp4`
 
       const savedTracks = clip.metadata?.audio?.tracks

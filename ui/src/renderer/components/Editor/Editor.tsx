@@ -1416,7 +1416,7 @@ export const Editor: FC<EditorProps> = ({
 
     try {
       // Generate unique filename with timestamp
-      const timestamp = new Date().toISOString().split(':').join('-').replace('.', '-').slice(0, 19)
+      const timestamp = new Date().toISOString().split(':').join('-').replace('.', '-').slice(0, -1)
       const baseFilename = clip.filename.replace('.mp4', '')
       const exportFilename = `${baseFilename}_export_${timestamp}.mp4`
 

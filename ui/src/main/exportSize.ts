@@ -75,7 +75,9 @@ export function exportVideoFilters(
   const filters: string[] = []
   if (fps || shape.fps < requested.fps) filters.push(`fps=${shape.fps}`)
   if (resolution) {
-    const [width, height] = resolution.split('x').map(Number)
+    const parts = resolution.split('x')
+    if (parts.length !== 2) throw new Error('Invalid export resolution.')
+    const [width, height] = parts.map(Number)
     if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0)
       throw new Error('Invalid export resolution.')
     const w = Math.max(2, Math.round((width * shape.height) / height / 2) * 2)
@@ -90,8 +92,9 @@ export function exportVideoFilters(
 }
 
 // fluent-ffmpeg's percent uses the entire source duration, even for a short trim.
-export function exportPercent(timemark: string, duration: number, fallback?: number) {
-  const seconds = timemark?.split(':').reduce((total, part) => total * 60 + Number(part), 0)
+export function exportPercent(timemark: string | undefined, duration: number, fallback?: number) {
+  const time = timemark?.trim()
+  const seconds = time ? time.split(':').reduce((total, part) => total * 60 + Number(part), 0) : NaN
   const value = Number.isFinite(seconds) ? (seconds / duration) * 100 : fallback
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0
 }

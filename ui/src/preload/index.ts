@@ -32,8 +32,8 @@ const electronAPI: ElectronAPI = {
     ipcRenderer.invoke('clips:saveMetadata', clipId, metadata),
   getClipMetadata: (clipId: string) => ipcRenderer.invoke('clips:getMetadata', clipId),
   deleteClip: (clipId: string) => ipcRenderer.invoke('clips:delete', clipId),
-  generateThumbnail: (clipId: string, videoPath: string, cutMs: number) =>
-    ipcRenderer.invoke('clips:generateThumbnail', clipId, videoPath, cutMs),
+  generateThumbnail: (clipId: string, videoPath: string, cutMs: number, visible?: boolean) =>
+    ipcRenderer.invoke('clips:generateThumbnail', clipId, videoPath, cutMs, visible),
   getExistingThumbnails: () => ipcRenderer.invoke('clips:getExistingThumbnails'),
   getVideoMetadata: (videoPath: string) => ipcRenderer.invoke('clips:getVideoMetadata', videoPath),
 

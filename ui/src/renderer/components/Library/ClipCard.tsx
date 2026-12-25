@@ -74,6 +74,7 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
     const hasAttemptedRef = useRef(false)
     const timeoutRef = useRef<NodeJS.Timeout | null>(null)
     const observerRef = useRef<IntersectionObserver | null>(null)
+    const requestedPicture = useRef<string | null>(null)
     const retryCountRef = useRef(0)
     const maxRetries = 3
     const cutMs = pictureCutMs(clip.metadata)
@@ -107,6 +108,11 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
       observerRef.current = new IntersectionObserver(
         entries => {
           entries.forEach(entry => {
+            if (!entry.isIntersecting) {
+              if (timeoutRef.current) clearTimeout(timeoutRef.current)
+              requestedPicture.current = null
+              return
+            }
             // Trigger if:
             // 1. Element is intersecting
             // 2. Haven't exceeded max retries
@@ -118,18 +124,25 @@ export const ClipCard: React.FC<ClipCardProps> = memo(
               if (!hasAttemptedRef.current || shouldRetry) {
                 setIsVisible(true)
                 hasAttemptedRef.current = true
-                retryCountRef.current++
 
                 // Load thumbnail and metadata
                 timeoutRef.current = setTimeout(async () => {
                   try {
-                    // Check again at call time in case props updated
-                    if (!isThumbnailCurrent) {
-                      await onGenerateThumbnail(clip.id, clip.path, cutMs)
-                    }
-                    if (!metadata) {
-                      await onFetchMetadata(clip.id, clip.path)
-                    }
+                    // Metadata can finish first and reattach the observer. Only
+                    // promote a pending picture on a real return to the viewport.
+                    const key = `${clip.path}/${cutMs}`
+                    const request = !isThumbnailCurrent && requestedPicture.current !== key
+                    if (!request && metadata) return
+                    retryCountRef.current++
+                    if (request) requestedPicture.current = key
+                    await Promise.all([
+                      request
+                        ? onGenerateThumbnail(clip.id, clip.path, cutMs).finally(() => {
+                            if (requestedPicture.current === key) requestedPicture.current = null
+                          })
+                        : undefined,
+                      metadata ? undefined : onFetchMetadata(clip.id, clip.path),
+                    ])
                   } catch (error) {
                     // Log error but allow retry on next visibility
                     console.error(`[ClipCard] Failed to load for ${clip.id}:`, error)

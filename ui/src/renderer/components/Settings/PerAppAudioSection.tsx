@@ -952,7 +952,10 @@ export const PerAppAudioSection: React.FC<PerAppAudioSectionProps> = ({
       <div className="overflow-hidden rounded-xl border border-border bg-background-tertiary">
         <button
           type="button"
-          onClick={() => setShowGameOverrides(v => !v)}
+          onClick={() => {
+            if (!showGameOverrides && !discovery && !discoveryLoading) onRefreshDiscovery()
+            setShowGameOverrides(v => !v)
+          }}
           aria-expanded={showGameOverrides}
           className="flex w-full items-center gap-3.5 px-4 py-3.5 text-left transition-colors hover:bg-white/[0.02] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent-primary/50"
         >
@@ -966,7 +969,9 @@ export const PerAppAudioSection: React.FC<PerAppAudioSectionProps> = ({
             <span className="mt-0.5 block text-xs text-text-muted">
               {discovery
                 ? `${discovery.installedGames.length} installed game${discovery.installedGames.length === 1 ? '' : 's'} detected · ${customGames.length} custom · ${ignoredExecutables.length} ignored`
-                : 'Detects Steam, Epic, Riot, GOG, Battle.net, Xbox & standalone games locally'}
+                : discoveryLoading
+                  ? 'Scanning…'
+                  : 'Detects Steam, Epic, Riot, GOG, Battle.net, Xbox & standalone games locally'}
             </span>
           </span>
           <span className="inline-flex items-center gap-1 text-xs font-medium text-text-muted">

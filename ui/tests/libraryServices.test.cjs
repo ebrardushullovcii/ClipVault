@@ -270,3 +270,22 @@ test('clip URLs survive the characters Windows allows in folder names', () => {
     )
   }
 })
+
+test('watcher rescan checks only missing and newly listed clips', async t => {
+  const dir = await scratch(t)
+  const watcher = new ClipsWatcher(dir, {
+    onAdd: assert.fail,
+    onRemove: assert.fail,
+    onError: assert.fail,
+  })
+  t.after(() => watcher.close())
+  await watcher.listed
+  const known = Array.from({ length: 315 }, (_, i) => 'clip' + i + '.mp4')
+  for (const filename of known) watcher.known.set(filename, filename)
+  watcher.settling.add('writing.mp4')
+  watcher.list = async () => [...known.slice(1), 'new.mp4', 'writing.mp4']
+  const checked = []
+  watcher.check = async name => checked.push(name)
+  await watcher.rescan()
+  assert.deepEqual(checked.sort(), ['clip0.mp4', 'new.mp4'])
+})

@@ -1,6 +1,6 @@
 {
   "name": "clipvault-ui",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "description": "ClipVault Editor UI - Modern video clip library and editor",
   "main": "dist/main/main.js",
   "author": "ClipVault Team",

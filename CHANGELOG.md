@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-25
+
+### Added
+
+- **Auto-delete exported clips:** optional setting under Settings → Export Defaults (off by default, 7 days when enabled) that automatically cleans up older shared clips in `exported-clips`, including ones exported previously, while never touching your full recordings.
+
+### Changed
+
+- **Faster library, editor and exports:** the library reads MP4 headers directly instead of spawning `ffprobe` for every clip, batches thumbnail and metadata updates smoothly during large imports and bulk deletes, scrubs the editor timeline without re-rendering on every mouse move, scales exports in a single pass with accurate trimmed progress, and defers window/app discovery in Settings until needed.
+- **Hardened security and builds:** sandboxed Electron windows with main-frame-only IPC, stricter CSP and canonical Export Preview authorization, encrypted migration of legacy YouTube credentials, content-hash runtime staging, and single-pass zero-cache release builds with signed build provenance.
+- Junctioned or symlinked `exported-clips` folders are now rejected for export and auto-delete safety.
+
+### Fixed
+
+- **Window capture hangs no longer interrupt recording or lose the replay buffer:** Windows Graphics Capture session startup and teardown now run off the OBS graphics thread on bounded background workers with timeout, cancellation and target PID verification.
+- Render hangs are tracked separately from encoder crashes so they no longer force CPU `x264` fallback, and repeated failures now notify you instead of stopping silently.
+- Hardened in-place trimming and clip identity handling (unique temp/backup paths with backup preservation on failed rollback, terminal `.mp4` parsing, waiting for active thumbnail jobs, resetting trim metadata even if `ffprobe` fails, and cleaning all cached tracks independently).
+- Fixed games whose names end in a period (such as `R.E.P.O.`) producing rejected clip IDs, Windows deleted-folder watcher spin recovery for clips and recorder status, and upgrade error checking for `settings.secure.json` backups.
+
 ## [2.1.1] - 2026-12-22
 
 ### Changed

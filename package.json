@@ -40,7 +40,7 @@
     "doctor:agent": "node scripts/agent-preflight.mjs",
     "guardrails": "node --test scripts/guardrails.test.mjs scripts/package-guard.test.mjs scripts/tooling.test.mjs scripts/hygiene.test.mjs scripts/run-app.test.mjs",
     "test:encoders": "node --test scripts/encoder-select.test.mjs ui/tests/exportEncoders.test.mjs ui/tests/exportSize.test.mjs",
-    "test:library": "node --test ui/tests/clipCut.test.mjs",
+    "test:library": "node --test ui/tests/clipCut.test.mjs ui/tests/thumbnailQueue.test.mjs ui/tests/libraryReact.test.mjs",
     "test:audio": "node --test ui/tests/streamingAudio.test.cjs",
     "test": "npm run guardrails && npm run test:encoders && npm run test:library && npm run test:audio && npm run ui:test",
     "check": "node scripts/check.mjs",

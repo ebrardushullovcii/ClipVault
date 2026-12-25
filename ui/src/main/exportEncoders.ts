@@ -118,3 +118,23 @@ export const exportEncoderOptions = (
       ]
   }
 }
+
+// Remember a successful CPU fallback for subsequent samples of this encoder only.
+// A different encoder may accept the GPU path. Stream copies have no decoder.
+export function createExportRunner<T extends { encoder: ExportEncoder | null }>(
+  run: (pass: T, gpuDecode: boolean) => Promise<void>,
+  beforeRetry: (error: unknown) => Promise<void>
+) {
+  const cpuDecode = new Set<string>()
+  return async (pass: T): Promise<void> => {
+    const name = pass.encoder?.name
+    if (!name || cpuDecode.has(name)) return run(pass, false)
+    try {
+      await run(pass, true)
+    } catch (error) {
+      await beforeRetry(error)
+      await run(pass, false)
+      cpuDecode.add(name)
+    }
+  }
+}

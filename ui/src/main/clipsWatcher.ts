@@ -87,7 +87,13 @@ export class ClipsWatcher {
     const names = await this.list()
     const present = new Set(names.map(name => name.toLowerCase()))
     const gone = [...this.known.entries()].filter(([key]) => !present.has(key))
-    await Promise.all([...names, ...gone.map(([, name]) => name)].map(name => this.check(name)))
+    // A clip that is known and still listed has nothing to report, so only the differences are
+    // looked at. Looking at every clip was one disk request per clip in the library, each time.
+    const added = names.filter(name => {
+      const key = name.toLowerCase()
+      return !this.known.has(key) && !this.settling.has(key)
+    })
+    await Promise.all([...added, ...gone.map(([, name]) => name)].map(name => this.check(name)))
   }
 
   private async sizeOf(filename: string): Promise<number | null> {

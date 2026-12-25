@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import {
+  createExportRunner,
   exportEncoderChain,
   exportEncoderOptions,
   exportThreads,
@@ -117,3 +118,44 @@ test(
     )
   }
 )
+
+test('CPU decode fallback sticks to one encoder, including across sample passes', async () => {
+  const [av1, software] = exportEncoderChain('av1', ['nvidia'])
+  const calls = []
+  const run = createExportRunner(
+    async ({ encoder }, gpu) => {
+      calls.push([encoder?.name, gpu])
+      if (encoder === av1 && gpu) throw new Error('GPU failed')
+    },
+    async () => calls.push('clean')
+  )
+  await run({ encoder: av1 })
+  await run({ encoder: av1 })
+  await run({ encoder: software })
+  await run({ encoder: null })
+  assert.deepEqual(calls, [
+    [av1.name, true],
+    'clean',
+    [av1.name, false],
+    [av1.name, false],
+    [software.name, true],
+    [undefined, false],
+  ])
+})
+
+test('a failed encoder does not poison the next one and disk errors stop retries', async () => {
+  const [first, next] = exportEncoderChain('av1', ['nvidia'])
+  const calls = []
+  const run = createExportRunner(
+    async ({ encoder }, gpu) => {
+      calls.push(gpu)
+      throw new Error(encoder === first ? 'unsupported' : 'no space left')
+    },
+    async error => {
+      if (/no space left/.test(error.message)) throw error
+    }
+  )
+  await assert.rejects(run({ encoder: first }), /unsupported/)
+  await assert.rejects(run({ encoder: next }), /no space left/)
+  assert.deepEqual(calls, [true, false, true])
+})

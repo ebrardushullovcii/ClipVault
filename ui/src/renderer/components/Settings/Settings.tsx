@@ -222,14 +222,13 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
   )
   const [audioAppsLoading, setAudioAppsLoading] = useState(false)
 
-  // Load settings, monitors, audio devices, and local app/game catalog on mount
+  // Load settings, monitors, and audio devices on mount.
+  // Discover windows and installed apps when their controls are first used.
   useEffect(() => {
-    loadSettings()
-    loadMonitors()
-    loadGpuVendors()
-    loadAudioDevices()
-    void loadCaptureWindows()
-    void loadAudioApps()
+    void loadSettings()
+    void loadMonitors()
+    void loadGpuVendors()
+    void loadAudioDevices()
   }, [])
 
   const cloneSettings = (value: AppSettings): AppSettings =>
@@ -287,7 +286,7 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
     }
   }
 
-  const loadAudioApps = async () => {
+  const loadAudioApps = useCallback(async () => {
     if (!window.electronAPI?.getAudioApps) return
     setAudioAppsLoading(true)
     try {
@@ -298,9 +297,9 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
     } finally {
       setAudioAppsLoading(false)
     }
-  }
+  }, [])
 
-  const loadCaptureWindows = async () => {
+  const loadCaptureWindows = useCallback(async () => {
     setWindowsLoading(true)
     setWindowsError(null)
     try {
@@ -310,12 +309,55 @@ export const Settings: React.FC<SettingsProps> = ({ onClose, onSettingsSaved }) 
     } finally {
       setWindowsLoading(false)
     }
-  }
+  }, [])
+
+  const captureTarget = settings?.video.capture_target
+  const captureMode = settings?.audio.capture_mode
+  // Track mode transitions separately from result/loading state. An empty list
+  // or failed discovery should leave the Refresh button in control.
+  const lastTarget = useRef<string>()
+  const lastMode = useRef<string>()
+  useEffect(() => {
+    if (
+      lastTarget.current !== captureTarget &&
+      captureTarget === 'window' &&
+      !windowsLoading &&
+      !captureWindows.length
+    ) {
+      void loadCaptureWindows()
+    }
+    lastTarget.current = captureTarget
+  }, [captureTarget, captureWindows.length, windowsLoading, loadCaptureWindows])
+
+  useEffect(() => {
+    if (
+      lastMode.current !== captureMode &&
+      captureMode === 'per_app' &&
+      !audioAppsDiscovery &&
+      !audioAppsLoading
+    ) {
+      void loadAudioApps()
+    }
+    lastMode.current = captureMode
+  }, [captureMode, audioAppsDiscovery, audioAppsLoading, loadAudioApps])
 
   const handleSave = async () => {
     if (!settings) return
     if (settings.video.capture_target === 'window' && !settings.video.capture_window) {
       setError('Choose a game or app window before saving.')
+      return
+    }
+
+    if (
+      settings.audio.capture_mode === 'per_app' &&
+      originalSettings?.audio.capture_mode !== 'per_app' &&
+      !audioAppsDiscovery?.loopbackSupported
+    ) {
+      setError(
+        audioAppsLoading
+          ? 'Wait for the audio scan to finish.'
+          : 'Per-app audio is unavailable. Choose Classic or scan again.'
+      )
       return
     }
 

@@ -1,4 +1,5 @@
-import { useCallback, useState } from 'react'
+import { createBatchedCache } from '../utils/batchedCache'
+import { useCallback } from 'react'
 import type { ClipInfo } from '../types/electron'
 
 export interface VideoMetadata {
@@ -29,23 +30,22 @@ interface UseVideoMetadataReturn {
   formatResolution: (width: number, height: number) => string
 }
 
-// Module-level cache that persists across component re-renders
-const globalMetadataCache: MetadataCache = {}
-const globalLoadingSet = new Set<string>()
+const cache = createBatchedCache<MetadataCache>({})
+const pending = new Map<string, symbol>()
 
 export const useVideoMetadata = (): UseVideoMetadataReturn => {
-  const [metadata, setMetadata] = useState<MetadataCache>(globalMetadataCache)
+  const metadata = cache.useSnapshot()
 
   // The clip list already carries what earlier sessions learned, so cards need no request each.
   const seedMetadata = useCallback((clips: ClipInfo[]) => {
     let added = false
     for (const clip of clips) {
-      if (clip.video && !globalMetadataCache[clip.id]) {
-        globalMetadataCache[clip.id] = clip.video
+      if (clip.video && !cache.values[clip.id]) {
+        cache.values[clip.id] = clip.video
         added = true
       }
     }
-    if (added) setMetadata({ ...globalMetadataCache })
+    if (added) cache.publish(true)
   }, [])
 
   const fetchMetadata = useCallback(
@@ -54,35 +54,26 @@ export const useVideoMetadata = (): UseVideoMetadataReturn => {
       videoPath: string,
       force = false
     ): Promise<VideoMetadata | undefined> => {
-      // Return cached metadata if available
-      if (force) delete globalMetadataCache[clipId]
-      if (globalMetadataCache[clipId]) {
-        return globalMetadataCache[clipId]
+      if (force && cache.values[clipId]) {
+        delete cache.values[clipId]
+        cache.publish()
       }
+      if (cache.values[clipId]) return cache.values[clipId]
+      if (!force && pending.has(clipId)) return undefined
 
-      // Skip if already loading
-      if (globalLoadingSet.has(clipId)) {
-        return undefined
-      }
-
-      // Mark as loading
-      globalLoadingSet.add(clipId)
-
+      const request = Symbol()
+      pending.set(clipId, request)
       try {
         const videoMetadata = await window.electronAPI.getVideoMetadata(videoPath)
-
-        // Store in global cache
-        globalMetadataCache[clipId] = videoMetadata
-
-        // Update React state (this will trigger re-render)
-        setMetadata({ ...globalMetadataCache })
-
+        if (pending.get(clipId) !== request) return undefined
+        cache.values[clipId] = videoMetadata
+        cache.publish()
         return videoMetadata
       } catch (err) {
         console.error(`[VideoMetadata] Failed to fetch for ${clipId}:`, err)
         return undefined
       } finally {
-        globalLoadingSet.delete(clipId)
+        if (pending.get(clipId) === request) pending.delete(clipId)
       }
     },
     []

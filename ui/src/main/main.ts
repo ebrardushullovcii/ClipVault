@@ -33,6 +33,7 @@ import { promisify } from 'util'
 import { cleanupOrphanedCache, getCacheStats, formatBytes } from './cleanup'
 import { parsePictureFile, pictureCutMs, pictureFile } from './clipCut'
 import {
+  createExportRunner,
   exportEncoderChain,
   exportEncoderOptions,
   exportThreads,
@@ -50,6 +51,8 @@ import {
   type ExportShape,
 } from './exportSize'
 import { removeFileWithRetry } from './fileRemoval'
+import { audioDeviceReader } from './audioDevices'
+import { ThumbnailQueue } from './thumbnailQueue'
 import { ClipsWatcher } from './clipsWatcher'
 import { GpuMode, STABLE_AFTER_MS } from './gpuMode'
 import { readMp4Info } from './mp4Info'
@@ -1675,6 +1678,38 @@ const getClipThumbnailPaths = async (clipId: string): Promise<string[]> =>
     .filter(file => parsePictureFile(file)?.clipId === clipId)
     .map(file => join(thumbnailsPath, file))
 
+// Deleting many clips asks for the pictures of each one. Listing a folder with thousands of
+// pictures takes longer than deleting a clip, so deletes that follow each other share a listing.
+const PICTURE_LISTING_MS = 1000
+let pictureListing: { byClip: Promise<Map<string, string[]>>; listedAt: number } | null = null
+
+/** For deleting only: a picture that is already gone must not matter to the caller. */
+const getClipThumbnailPathsForDelete = async (clipId: string): Promise<string[]> => {
+  if (!pictureListing || Date.now() - pictureListing.listedAt > PICTURE_LISTING_MS) {
+    const byClip = readdir(thumbnailsPath)
+      .catch(() => {
+        if (pictureListing?.byClip === byClip) pictureListing = null
+        return []
+      })
+      .then(files => {
+        const pictures = new Map<string, string[]>()
+        for (const file of files) {
+          const picture = parsePictureFile(file)
+          if (!picture) continue
+          const paths = pictures.get(picture.clipId) ?? []
+          paths.push(join(thumbnailsPath, file))
+          pictures.set(picture.clipId, paths)
+        }
+        return pictures
+      })
+    pictureListing = { byClip, listedAt: Date.now() }
+  }
+  // The picture of the beginning is named after the clip, so it never depends on the listing.
+  const beginning = ensureSafeClipThumbnailPath(clipId, 0)
+  const listed = (await pictureListing.byClip).get(clipId) ?? []
+  return [beginning, ...listed.filter(path => path !== beginning)]
+}
+
 const ensureSafeClipAudioCachePath = (clipId: string, trackNumber: number): string => {
   if (!Number.isInteger(trackNumber) || trackNumber < 1 || trackNumber > 6) {
     throw new Error(`Invalid audio track number: ${trackNumber}`)
@@ -1953,32 +1988,21 @@ ipcMain.handle('system:getCaptureWindows', async () => {
   return JSON.parse(stdout)
 })
 
+const readAudioDevices = audioDeviceReader(async () => {
+  const { backendPath } = getBackendPaths()
+  if (!existsSync(backendPath))
+    throw new Error('Backend executable not found for audio device enumeration')
+  const { stdout } = await execFileAsync(backendPath, ['--list-audio-devices'], {
+    encoding: 'utf8',
+    timeout: 5000,
+    windowsHide: true,
+  })
+  return stdout
+})
+
 ipcMain.handle('audio:getDevices', async (_, type: 'output' | 'input') => {
   try {
-    const { backendPath } = getBackendPaths()
-
-    if (!existsSync(backendPath)) {
-      console.warn('Backend executable not found for audio device enumeration')
-      return []
-    }
-
-    // Use async execFile to avoid blocking the main process
-    const { stdout } = await execFileAsync(backendPath, ['--list-audio-devices'], {
-      encoding: 'utf8',
-      timeout: 5000,
-    })
-
-    try {
-      const devices = JSON.parse(stdout)
-      if (type === 'output') {
-        return devices.filter((d: { type: string }) => d.type === 'output')
-      } else {
-        return devices.filter((d: { type: string }) => d.type === 'input')
-      }
-    } catch {
-      console.error('Failed to parse audio devices:', stdout)
-      return []
-    }
+    return await readAudioDevices(type)
   } catch (error) {
     console.error('Failed to get audio devices:', error)
     return []
@@ -2242,7 +2266,7 @@ ipcMain.handle('clips:delete', async (_, clipId: string) => {
   try {
     audioExtractionControllers.get(clipId)?.abort()
     await Promise.allSettled([
-      activeThumbnail?.clipId === clipId ? activeThumbnail.job : undefined,
+      thumbnailQueue.runningFor(clipId),
       activeAudioExtractions.get(clipId),
       pendingMetadataSaves.get(clipId),
     ])
@@ -2251,7 +2275,7 @@ ipcMain.handle('clips:delete', async (_, clipId: string) => {
     const cleanup = await Promise.allSettled(
       [
         ensureSafeClipMetadataPath(clipId),
-        ...(await getClipThumbnailPaths(clipId)),
+        ...(await getClipThumbnailPathsForDelete(clipId)),
         ...getAllClipAudioCachePaths(clipId),
       ].map(removeFileWithRetry)
     )
@@ -2403,26 +2427,25 @@ function runBelowOthers(command: ffmpeg.FfmpegCommand): void {
   }
 }
 
-// All thumbnail callers share one queue and one job per picture.
-let thumbnailQueue: Promise<unknown> = Promise.resolve()
-const pendingThumbnailJobs = new Map<string, Promise<string>>()
-let activeThumbnail: { clipId: string; job: Promise<string> } | null = null
+const thumbnailQueue = new ThumbnailQueue()
 
-/** Makes the picture of a clip's beginning, or of its cut at `cutMs`, unless there is one. */
-function generateClipThumbnail(clipId: string, videoPath: string, cutMs = 0): Promise<string> {
+function generateClipThumbnail(
+  clipId: string,
+  videoPath: string,
+  cutMs = 0,
+  requested = false,
+  forceRefresh = false
+): Promise<string> {
   const thumbnailPath = ensureSafeClipThumbnailPath(clipId, cutMs)
   const expectedVideoPath = ensureSafeClipVideoPath(clipId)
   if (resolve(videoPath).toLowerCase() !== resolve(expectedVideoPath).toLowerCase()) {
     return Promise.reject(new Error('Thumbnail path does not match the clip.'))
   }
-  const existing = pendingThumbnailJobs.get(thumbnailPath)
-  if (existing) return existing
-
-  const makeThumbnail = async (): Promise<string> => {
+  const make = async () => {
     if (deletingClips.has(clipId)) throw new Error('Clip is being deleted.')
     if (!existsSync(expectedVideoPath)) throw new Error('Clip no longer exists.')
     const url = 'clipvault://thumb/' + encodeURIComponent(basename(thumbnailPath))
-    if (existsSync(thumbnailPath)) return url
+    if (!forceRefresh && existsSync(thumbnailPath)) return url
     await mkdir(thumbnailsPath, { recursive: true })
     // The recorder can be making the same thumbnail, so only ever show finished files.
     const partialPath = `${thumbnailPath}.partial`
@@ -2458,30 +2481,27 @@ function generateClipThumbnail(clipId: string, videoPath: string, cutMs = 0): Pr
           .run()
       })
       await rename(partialPath, thumbnailPath)
+      pictureListing = null // It has one more picture now.
       return url
     } catch (error) {
       await removeFileWithRetry(partialPath).catch(() => {})
-      if (existsSync(thumbnailPath)) return url
+      if (!forceRefresh && existsSync(thumbnailPath)) return url
       throw error
     }
   }
-
-  const job = thumbnailQueue
-    .then(() => {
-      activeThumbnail = { clipId, job: makeThumbnail() }
-      return activeThumbnail.job
-    })
-    .finally(() => {
-      activeThumbnail = null
-      pendingThumbnailJobs.delete(thumbnailPath)
-    })
-  pendingThumbnailJobs.set(thumbnailPath, job)
-  thumbnailQueue = job.catch(() => {})
-  return job
+  return thumbnailQueue.enqueue(clipId, thumbnailPath, requested, make, forceRefresh)
 }
 
-ipcMain.handle('clips:generateThumbnail', (_, clipId: string, videoPath: string, cutMs: unknown) =>
-  generateClipThumbnail(clipId, videoPath, Number.isSafeInteger(cutMs) ? Number(cutMs) : 0)
+ipcMain.handle(
+  'clips:generateThumbnail',
+  (_, clipId: string, videoPath: string, cutMs: unknown, visible = true, forceRefresh = false) =>
+    generateClipThumbnail(
+      clipId,
+      videoPath,
+      Number.isSafeInteger(cutMs) ? Number(cutMs) : 0,
+      visible,
+      forceRefresh
+    )
 )
 
 // Get video file URL for loading in video element
@@ -2554,16 +2574,32 @@ ipcMain.handle('clips:getVideoMetadata', async (_, videoPath: string) => {
 async function preGenerateThumbnails() {
   try {
     const clipsDir = getClipsPath()
-    const files = await readdir(clipsDir)
-    const existing = new Set(await readdir(thumbnailsPath).catch(() => []))
-    const cuts = new Map<string, number>()
-    for (const filename of files.filter(file => file.endsWith('.mp4')).reverse()) {
-      const clipId = filename.slice(0, -4)
-      const metadata = await readFile(ensureSafeClipMetadataPath(clipId), 'utf-8')
-        .then(content => JSON.parse(content) as unknown)
-        .catch(() => null)
-      cuts.set(clipId, pictureCutMs(metadata))
-    }
+    const metadataDir = join(clipsDir, 'clips-metadata')
+    const [files, pictures, metadata] = await Promise.all([
+      readdir(clipsDir),
+      readdir(thumbnailsPath).catch(() => [] as string[]),
+      readdir(metadataDir).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error
+        return [] as string[]
+      }),
+    ])
+    const existing = new Set(pictures)
+    const names = new Set(metadata.map(file => file.toLowerCase()))
+    const ids = files
+      .filter(file => file.endsWith('.mp4'))
+      .reverse()
+      .map(file => file.slice(0, -4))
+      .filter(isSafeClipId)
+    const cuts = new Map(
+      await mapLimited(ids, 64, async clipId => {
+        if (!names.has(clipId.toLowerCase() + '.json')) return [clipId, 0] as const
+        const path = ensureSafeClipScopedPath(metadataDir, clipId, '.json')
+        const data = await readFile(path, 'utf-8')
+          .then(content => JSON.parse(content) as unknown)
+          .catch(() => null)
+        return [clipId, pictureCutMs(data)] as const
+      })
+    )
     // Pictures of cuts that were moved since.
     for (const file of existing) {
       const picture = parsePictureFile(file)
@@ -2572,7 +2608,11 @@ async function preGenerateThumbnails() {
     }
     for (const [clipId, cutMs] of cuts) {
       // The library can have asked for it in the meantime.
-      if (existsSync(ensureSafeClipThumbnailPath(clipId, cutMs)) || deletingClips.has(clipId))
+      if (
+        existing.has(pictureFile(clipId, cutMs)) ||
+        deletingClips.has(clipId) ||
+        existsSync(ensureSafeClipThumbnailPath(clipId, cutMs))
+      )
         continue
       await generateClipThumbnail(clipId, join(clipsDir, `${clipId}.mp4`), cutMs).catch(error =>
         logThumbnail('Pre-generation failed: ' + clipId + ': ' + error)
@@ -4488,22 +4528,11 @@ ipcMain.handle(
       // Neither another decoder nor another encoder helps a full disk
       const isDiskFull = (error: unknown) => /no space left/i.test(String(error))
 
-      // Decoding is most of the CPU work when the GPU encodes, so the GPU decodes too. A graphics
-      // card that cannot read this clip's codec falls back to the CPU for the rest of the export.
-      let gpuDecode = needsReencode
-      const runExport = async (pass: ExportPass): Promise<void> => {
-        if (gpuDecode) {
-          try {
-            return await runFfmpeg(pass, true)
-          } catch (error) {
-            if (isDiskFull(error)) throw error
-            console.warn('Export with GPU decoding failed; decoding on the CPU:', error)
-            await removePartialOutput()
-          }
-        }
-        await runFfmpeg(pass, false)
-        gpuDecode = false
-      }
+      const runExport = createExportRunner(runFfmpeg, async error => {
+        if (isDiskFull(error)) throw error
+        console.warn('Export with GPU decoding failed; decoding on the CPU:', error)
+        await removePartialOutput()
+      })
 
       const encodedKbps = async (seconds: number, plan: BitratePlan) =>
         ((await stat(outputPath)).size * 8) / seconds / 1000 - plan.audioKbps

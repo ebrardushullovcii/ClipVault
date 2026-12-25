@@ -28,6 +28,7 @@ import { ClipCard } from './ClipCard'
 import { GameTagEditor } from '../GameTagEditor'
 import { useThumbnails } from '../../hooks/useThumbnails'
 import { useVideoMetadata, type VideoMetadata } from '../../hooks/useVideoMetadata'
+import { useClipEvents } from '../../hooks/useClipEvents'
 import { useLibraryState } from '../../hooks/useLibraryState'
 import { pictureCutMs } from '../../../main/clipCut'
 import { clipVideoUrl } from '../../utils/media'
@@ -267,9 +268,7 @@ export const Library: React.FC<LibraryProps> = ({
     [metadata]
   )
 
-  // Track filenames currently being processed to avoid re-processing on re-renders
-  const processingFilesRef = useRef<Set<string>>(new Set())
-  const refreshTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+  const { beginDelete, finishDelete } = useClipEvents(setClips, generateThumbnail, fetchMetadata)
   const selectedClips = useMemo(
     () => clips.filter(clip => selectedClipIds.has(clip.id)),
     [clips, selectedClipIds]
@@ -356,83 +355,6 @@ export const Library: React.FC<LibraryProps> = ({
     return 4
   }
 
-  // Load clips on mount
-  useEffect(() => {
-    if (isRestored) {
-      loadClips()
-    }
-
-    const unsubscribeNew = window.electronAPI.on('clips:new', (data: unknown) => {
-      const { filename, path } = data as { filename: string; path: string }
-
-      // Skip if already processing this file
-      if (processingFilesRef.current.has(filename)) {
-        console.log(`[Library] Skipping duplicate processing for ${filename}`)
-        return
-      }
-
-      // Mark as processing
-      processingFilesRef.current.add(filename)
-
-      // Immediately add placeholder to show something to the user
-      const newClip: ClipInfo = {
-        id: filename.replace('.mp4', ''),
-        filename,
-        path,
-        size: 0,
-        createdAt: new Date().toISOString(),
-        modifiedAt: new Date().toISOString(),
-        metadata: null,
-      }
-      setClips(prev => (prev.some(clip => clip.filename === filename) ? prev : [newClip, ...prev]))
-
-      // The watcher waits for a stable file. Retry only when that clip is not ready.
-      const refresh = async (attempt = 0) => {
-        if (!processingFilesRef.current.has(filename)) return
-        const ready = await refreshClipData(filename, true)
-        if (!processingFilesRef.current.has(filename)) return
-        if (ready || attempt >= 2) {
-          processingFilesRef.current.delete(filename)
-          refreshTimersRef.current.delete(filename)
-          return
-        }
-        refreshTimersRef.current.set(
-          filename,
-          setTimeout(() => void refresh(attempt + 1), 1000)
-        )
-      }
-      void refresh()
-    })
-
-    const unsubscribeRemoved = window.electronAPI.on('clips:removed', (data: unknown) => {
-      const { filename } = data as { filename: string }
-      setClips(prev => prev.filter(clip => clip.filename !== filename))
-      // Clean up tracking when file is removed
-      processingFilesRef.current.delete(filename)
-      clearTimeout(refreshTimersRef.current.get(filename))
-      refreshTimersRef.current.delete(filename)
-    })
-
-    // Listen for trim-in-place completion to refresh the clip in the list
-    const unsubscribeTrimmed = window.electronAPI.on('clip:trimmed', (data: unknown) => {
-      const { filename } = data as { filename: string }
-      console.log(`[Library] Clip trimmed, refreshing: ${filename}`)
-      // Use refreshClipData to reload clip info and regenerate thumbnail/metadata
-      refreshClipData(filename, true).catch(error =>
-        console.error('[Library] Failed to refresh trimmed clip:', error)
-      )
-    })
-
-    return () => {
-      refreshTimersRef.current.forEach(clearTimeout)
-      refreshTimersRef.current.clear()
-      processingFilesRef.current.clear()
-      unsubscribeNew?.()
-      unsubscribeRemoved?.()
-      unsubscribeTrimmed?.()
-    }
-  }, [isRestored])
-
   // Poll infrequently as a safety net. The main-process watcher handles normal updates.
   useEffect(() => {
     if (!isRestored) return
@@ -478,45 +400,6 @@ export const Library: React.FC<LibraryProps> = ({
     }
   }, [isRestored, isActive, seedMetadata])
 
-  // Refresh data for a specific clip
-  const refreshClipData = useCallback(
-    async (filename: string, force = false) => {
-      try {
-        const updatedClip = await window.electronAPI.getClip(filename.replace(/\.mp4$/, ''))
-
-        if (updatedClip) {
-          // Update the clip in state with real data
-          setClips(prev => prev.map(clip => (clip.filename === filename ? updatedClip : clip)))
-
-          // Trigger thumbnail generation
-          if (updatedClip.path && updatedClip.size > 0) {
-            console.log(`[Library] Generating thumbnail for ${filename}...`)
-            const cutMs = pictureCutMs(updatedClip.metadata)
-            generateThumbnail(updatedClip.id, updatedClip.path, cutMs, force)
-              .then(() => console.log(`[Library] Thumbnail generated for ${filename}`))
-              .catch(err =>
-                console.error(`[Library] Failed to generate thumbnail for ${filename}:`, err)
-              )
-
-            // Fetch video metadata (duration, resolution, etc.)
-            console.log(`[Library] Fetching metadata for ${filename}...`)
-            fetchMetadata(updatedClip.id, updatedClip.path, force)
-              .then(() => console.log(`[Library] Metadata fetched for ${filename}`))
-              .catch(err =>
-                console.error(`[Library] Failed to fetch metadata for ${filename}:`, err)
-              )
-          }
-          return updatedClip.size > 0
-        }
-        return false
-      } catch (err) {
-        console.error(`[Library] Failed to refresh clip data for ${filename}:`, err)
-        return false
-      }
-    },
-    [generateThumbnail, fetchMetadata]
-  )
-
   const loadClips = useCallback(async () => {
     try {
       setLoading(true)
@@ -532,6 +415,10 @@ export const Library: React.FC<LibraryProps> = ({
       setLoading(false)
     }
   }, [seedMetadata])
+
+  useEffect(() => {
+    if (isRestored) void loadClips()
+  }, [isRestored, loadClips])
 
   // Handle metadata updates from Editor (real-time updates!) - defined first
   const handleMetadataUpdate = useCallback(
@@ -1116,37 +1003,37 @@ export const Library: React.FC<LibraryProps> = ({
 
     stopHoverPreview()
     setIsBulkDeleting(true)
-    const deletedIds = new Set<string>()
+    const deleted: string[] = []
     const failed: string[] = []
 
-    for (const clip of selectedClips) {
-      try {
-        const result = await window.electronAPI.deleteClip(clip.id)
-        if (result?.success) {
-          deletedIds.add(clip.id)
-        } else {
+    beginDelete()
+    try {
+      for (const clip of selectedClips) {
+        try {
+          const result = await window.electronAPI.deleteClip(clip.id)
+          if (result?.success) {
+            deleted.push(clip.filename)
+          } else {
+            failed.push(clip.filename)
+          }
+        } catch (error) {
+          console.error('[Library] Failed to delete clip:', error)
           failed.push(clip.filename)
         }
-      } catch (error) {
-        console.error('[Library] Failed to delete clip:', error)
-        failed.push(clip.filename)
       }
+    } finally {
+      finishDelete(deleted)
+      setIsBulkDeleting(false)
+      setShowDeleteConfirm(false)
+      clearSelection()
     }
-
-    if (deletedIds.size > 0) {
-      setClips(prev => prev.filter(clip => !deletedIds.has(clip.id)))
-    }
-
-    setIsBulkDeleting(false)
-    setShowDeleteConfirm(false)
-    clearSelection()
 
     if (failed.length > 0) {
       showBulkMessage(`Failed to delete ${failed.length} clips`)
     } else {
       showBulkMessage('Deleted selected clips')
     }
-  }, [clearSelection, selectedClips, showBulkMessage, stopHoverPreview])
+  }, [beginDelete, finishDelete, clearSelection, selectedClips, showBulkMessage, stopHoverPreview])
 
   const handleBulkExport = useCallback(async () => {
     if (selectedClips.length === 0) return

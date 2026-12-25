@@ -825,6 +825,9 @@ export const Editor: FC<EditorProps> = ({
   const loopWithinTrimRef = useRef(false)
   // Where a dragged playhead went while the video was still seeking
   const queuedSeekRef = useRef<number | null>(null)
+  // While the playhead is dragged, only the playhead and the clock follow the mouse. Rendering
+  // the whole editor for every step of the drag takes the time the video needs to show pictures.
+  const isScrubbingRef = useRef(false)
   // Stops the per-frame loop; stored in ref so play/pause handlers can start/stop it
   const stopFramesRef = useRef<(() => void) | null>(null)
 
@@ -915,7 +918,8 @@ export const Editor: FC<EditorProps> = ({
         queuedSeekRef.current = null
         return
       }
-      setCurrentTime(video.currentTime)
+      if (isScrubbingRef.current) position.set(video.currentTime)
+      else setCurrentTime(video.currentTime)
       if (!video.paused && !video.ended) handlePlay()
     }
 
@@ -977,6 +981,7 @@ export const Editor: FC<EditorProps> = ({
     stopAudioPlayback,
     syncTimelineBounds,
     setCurrentTime,
+    position,
   ])
 
   useEffect(() => {
@@ -1128,16 +1133,21 @@ export const Editor: FC<EditorProps> = ({
   // seek, so without waiting for each picture none would show until the mouse rests.
   const scrub = useCallback(
     (time: number) => {
-      if (!videoRef.current?.seeking) {
-        seek(time)
-        return
-      }
+      const video = videoRef.current
+      if (!video) return
       const newTime = Math.max(0, Math.min(duration, time))
-      queuedSeekRef.current = newTime
-      setCurrentTime(newTime)
+      if (video.seeking) {
+        queuedSeekRef.current = newTime
+      } else {
+        queuedSeekRef.current = null
+        video.currentTime = newTime
+        if (isPlaying) startAudioPlayback(newTime)
+      }
+      // Not setCurrentTime(): see isScrubbingRef. The drag settles where it ends.
+      position.set(newTime)
       updateLoopIntent(newTime)
     },
-    [seek, setCurrentTime, duration, updateLoopIntent]
+    [position, duration, isPlaying, startAudioPlayback, updateLoopIntent]
   )
 
   const lazyExtractTracks = useCallback(
@@ -1281,6 +1291,7 @@ export const Editor: FC<EditorProps> = ({
   }, [])
 
   const handlePlayheadDragStart = useCallback(() => {
+    isScrubbingRef.current = true
     setIsDragging('playhead')
   }, [])
 
@@ -1303,6 +1314,11 @@ export const Editor: FC<EditorProps> = ({
     }
 
     const handleMouseUp = () => {
+      if (isScrubbingRef.current) {
+        isScrubbingRef.current = false
+        // Now the editor learns where the playhead is, and saves it.
+        setSettledTime(position.get())
+      }
       setIsDragging(null)
     }
 
@@ -1315,7 +1331,7 @@ export const Editor: FC<EditorProps> = ({
       document.removeEventListener('mousemove', handleMouseMove)
       document.removeEventListener('mouseup', handleMouseUp)
     }
-  }, [clampedTrimEnd, clampedTrimStart, isDragging, minTrimLength, safeDuration, scrub])
+  }, [clampedTrimEnd, clampedTrimStart, isDragging, minTrimLength, position, safeDuration, scrub])
 
   // Add tag
   const handleAddTag = useCallback(() => {

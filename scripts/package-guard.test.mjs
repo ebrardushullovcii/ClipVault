@@ -114,6 +114,14 @@ function makeTree(t, files) {
   return dir
 }
 
+test('unpacked packaging runs the normal build without publishing', () => {
+  const rootScripts = JSON.parse(read('package.json')).scripts
+  const uiScripts = JSON.parse(read('ui/package.json')).scripts
+  assert.match(rootScripts['package:dir'], /npm run ui:dist:dir/)
+  assert.match(rootScripts['ui:dist:dir'], /npm --prefix ui run dist:dir/)
+  assert.match(uiScripts['dist:dir'], /npm run build && electron-builder --win --dir --publish never/)
+})
+
 test('package staging preserves listed files and prunes stale paths and type conflicts', t => {
   const stage = makeTree(t, {
     'bin/keep.dll': 'keep',
@@ -177,6 +185,62 @@ test('PE reader returns imports, exports, toolset and file version', () => {
   assert.deepEqual(image.linkerVersion, [14, 42])
   assert.deepEqual(image.fileVersion, [31, 0, 0, 0])
   assert.equal(parsePe(makePe({ imports: [kernel32], bits: 32 })).is64, false)
+})
+
+// Put a misleading signature both before the resources and in a different
+// resource. The directory starts inside .rdata, not at a section boundary.
+function versionedPe(bits = 64) {
+  const image = makePe({ bits, version: [1, 2, 3, 4] })
+  const directory = 0x98 + (bits === 64 ? 112 : 96) + 2 * 8
+  const rva = 0x1200
+  image.writeUInt32LE(rva, directory)
+  image.writeUInt32LE(0x200, directory + 4)
+  const resources = image.subarray(0x400, 0x600)
+  resources.writeUInt16LE(2, 14)
+  resources.writeUInt32LE(3, 16) // RT_ICON
+  resources.writeUInt32LE(0x80000080, 20)
+  resources.writeUInt32LE(16, 24) // RT_VERSION
+  resources.writeUInt32LE(0x80000020, 28)
+  resources.writeUInt16LE(1, 0x20 + 14)
+  resources.writeUInt32LE(1, 0x30)
+  resources.writeUInt32LE(0x80000040, 0x34)
+  resources.writeUInt16LE(1, 0x40 + 14)
+  resources.writeUInt32LE(1033, 0x50)
+  resources.writeUInt32LE(0x60, 0x54)
+  resources.writeUInt32LE(rva + 0x100, 0x60)
+  resources.writeUInt32LE(0x80, 0x64)
+  resources.writeUInt32LE(0xfeef04bd, 0xb0)
+  resources.writeUInt32LE(0xfeef04bd, 0x128)
+  resources.writeUInt32LE(0x000e0034, 0x130)
+  resources.writeUInt32LE(0x00070002, 0x134)
+  return { image, resources, directory }
+}
+
+test('PE reader prefers RT_VERSION over earlier lookalikes in PE32 and PE32+', () => {
+  for (const bits of [32, 64]) {
+    assert.deepEqual(parsePe(versionedPe(bits).image).fileVersion, [14, 52, 7, 2])
+  }
+})
+
+test('PE reader falls back for absent, malformed and truncated version resources', () => {
+  for (const corrupt of [
+    ({ image, directory }) => image.writeUInt32LE(0xffffffff, directory),
+    ({ image, directory }) => image.writeUInt32LE(0x5000, directory + 4),
+    ({ resources }) => resources.writeUInt16LE(0xffff, 14),
+    ({ resources }) => resources.writeUInt32LE(17, 24),
+    ({ resources }) => resources.writeUInt32LE(0x20, 28),
+    ({ resources }) => resources.writeUInt32LE(0xffffffff, 0x34),
+    ({ resources }) => resources.writeUInt32LE(0x1ff, 0x54),
+    ({ resources }) => resources.writeUInt32LE(0x11ff, 0x60),
+    ({ resources }) => resources.writeUInt32LE(0x200, 0x64),
+    ({ resources }) => resources.writeUInt32LE(0x2c, 0x64),
+    ({ resources }) => resources.writeUInt32LE(0, 0x128),
+  ]) {
+    const fixture = versionedPe()
+    corrupt(fixture)
+    assert.deepEqual(parsePe(fixture.image).fileVersion, [1, 2, 3, 4], String(corrupt))
+  }
+  assert.equal(parsePe(makePe()).fileVersion, null)
 })
 
 test('PE reader handles a real Windows binary', { skip: process.platform !== 'win32' }, () => {

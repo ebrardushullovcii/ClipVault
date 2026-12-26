@@ -17,7 +17,7 @@ const source = ts.transpileModule(
 ).outputText
 
 // Exercise the real hook, with controllable media clocks and play promises.
-function mount(firstUrl = 'desktop', secondUrl = 'mic') {
+function mount(firstUrl = 'desktop', secondUrl = 'mic', options = {}) {
   const effects = []
   const tracks = []
   const errors = []
@@ -65,6 +65,7 @@ function mount(firstUrl = 'desktop', secondUrl = 'mic') {
   vm.runInNewContext(source, {
     exports,
     Audio,
+    ...(options.AudioContext ? { AudioContext: options.AudioContext } : {}),
     document,
     DOMException,
     performance: { now: () => now },
@@ -80,7 +81,7 @@ function mount(firstUrl = 'desktop', secondUrl = 'mic') {
   const hook = exports.useStreamingAudio(
     { current: video },
     [
-      { id: 1, url: firstUrl, gain: 0.7 },
+      { id: 1, url: firstUrl, gain: options.firstGain ?? 0.7 },
       { id: 2, url: secondUrl, gain: 0.4 },
     ],
     () => errors.push('error')
@@ -198,5 +199,80 @@ test('sync corrects large drift, preserves stable rate, and stops when hidden', 
   document.visibilityState = 'hidden'
   hook.syncAudioPlayback()
   assert.ok(tracks[0].paused)
+  cleanup()
+})
+
+test('boosted tracks play through a Web Audio gain and limiter', () => {
+  const contexts = []
+  class Node {
+    constructor(kind) {
+      this.kind = kind
+      this.outputs = []
+      this.disconnected = false
+    }
+    connect(target) {
+      this.outputs.push(target)
+    }
+    disconnect() {
+      this.disconnected = true
+    }
+  }
+  const param = () => ({ value: 0 })
+  class AudioContext {
+    constructor() {
+      this.state = 'suspended'
+      this.resumed = 0
+      this.closed = false
+      this.destination = new Node('destination')
+      this.sources = []
+      contexts.push(this)
+    }
+    createDynamicsCompressor() {
+      return Object.assign(new Node('limiter'), {
+        threshold: param(),
+        knee: param(),
+        ratio: param(),
+        attack: param(),
+        release: param(),
+      })
+    }
+    createGain() {
+      return Object.assign(new Node('gain'), { gain: param() })
+    }
+    createMediaElementSource(element) {
+      const source = Object.assign(new Node('source'), { element })
+      this.sources.push(source)
+      return source
+    }
+    resume() {
+      this.resumed += 1
+      return Promise.resolve()
+    }
+    close() {
+      this.closed = true
+      return Promise.resolve()
+    }
+  }
+  const { tracks, cleanup } = mount('desktop', 'mic', { AudioContext, firstGain: 3 })
+  assert.equal(contexts.length, 1)
+  const [context] = contexts
+  // Only the boosted track leaves the plain media element path.
+  assert.equal(context.sources.length, 1)
+  const [source] = context.sources
+  assert.equal(source.element, tracks[0])
+  assert.equal(tracks[0].volume, 1)
+  const [gainNode] = source.outputs
+  assert.equal(gainNode.gain.value, 3)
+  assert.equal(gainNode.outputs[0].kind, 'limiter')
+  assert.equal(gainNode.outputs[0].outputs[0], context.destination)
+  assert.ok(context.resumed > 0)
+  assert.equal(tracks[1].volume, 0.4)
+  cleanup()
+  assert.ok(source.disconnected && gainNode.disconnected && context.closed)
+})
+
+test('boosted gain without Web Audio still plays at full element volume', () => {
+  const { tracks, cleanup } = mount('desktop', 'mic', { firstGain: 4 })
+  assert.equal(tracks[0].volume, 1)
   cleanup()
 })

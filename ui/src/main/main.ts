@@ -2902,6 +2902,9 @@ ipcMain.handle('audio:cancelExtraction', (_, clipId: string) => {
   audioExtractionControllers.get(clipId)?.abort()
 })
 
+// Editor track sliders boost up to 500%.
+const MAX_EXPORT_TRACK_GAIN = 5
+
 // Export clip with trim and audio track selection (supports 1..6 tracks)
 ipcMain.handle(
   'editor:exportClip',
@@ -2981,15 +2984,17 @@ ipcMain.handle(
                 )
                 .map(t => ({
                   streamIndex: t.index - 1,
-                  volume: Number.isFinite(t.volume) ? Math.max(0, Math.min(2, t.volume)) : 1.0,
+                  volume: Number.isFinite(t.volume)
+                    ? Math.max(0, Math.min(MAX_EXPORT_TRACK_GAIN, t.volume))
+                    : 1.0,
                 }))
                 .filter(t => t.volume > 0)
             : [
                 ...(audioTrack1 && probedStreamCount >= 1 && vol1 > 0
-                  ? [{ streamIndex: 0, volume: Math.max(0, Math.min(2, vol1)) }]
+                  ? [{ streamIndex: 0, volume: Math.max(0, Math.min(MAX_EXPORT_TRACK_GAIN, vol1)) }]
                   : []),
                 ...(audioTrack2 && probedStreamCount >= 2 && vol2 > 0
-                  ? [{ streamIndex: 1, volume: Math.max(0, Math.min(2, vol2)) }]
+                  ? [{ streamIndex: 1, volume: Math.max(0, Math.min(MAX_EXPORT_TRACK_GAIN, vol2)) }]
                   : []),
               ]
 
@@ -3089,11 +3094,14 @@ ipcMain.handle(
                 const single = requestedAudioTracks[0]
                 const needsVolumeFilter = Math.abs(single.volume - 1.0) > 0.001
                 if (needsVolumeFilter) {
+                  // A boosted track gets the same limiter as a mix so peaks don't hard clip.
+                  const boostLimiter =
+                    single.volume > 1 ? ',alimiter=limit=0.95:attack=5:release=50' : ''
                   command.outputOptions([
                     '-map 0:v:0',
                     `-map 0:a:${single.streamIndex}`,
                     '-filter:a:0',
-                    `volume=${single.volume}`,
+                    `volume=${single.volume}${boostLimiter}`,
                   ])
                 } else {
                   command.outputOptions(['-map 0:v:0', `-map 0:a:${single.streamIndex}`])

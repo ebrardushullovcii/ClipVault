@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-26
+
+### Added
+
+- **Boost audio tracks up to 500%:** editor track volume sliders now put 100% in the middle and boost up to 500% at the end (three quarters of the bar is 300%). Boosted tracks play louder in the preview and in exports, with a limiter so loud moments don't clip harshly.
+
 ## [2.2.0] - 2026-12-25
 
 ### Added

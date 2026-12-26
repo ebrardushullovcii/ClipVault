@@ -13,6 +13,8 @@ interface ManagedTrack {
   audio: HTMLAudioElement
   error: () => void
   gain: number
+  // Set once a track is boosted past 100%: media elements cap volume at 1.
+  boost?: { source: MediaElementAudioSourceNode; node: GainNode }
 }
 
 type Playback = {
@@ -23,8 +25,10 @@ type Playback = {
   updateTracks: (nextTracks: StreamingAudioTrack[]) => void
 }
 
+const MAX_TRACK_GAIN = 5
+
 const clampVolume = (value: number) =>
-  Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0
+  Number.isFinite(value) ? Math.max(0, Math.min(MAX_TRACK_GAIN, value)) : 0
 
 const MAX_AUDIO_DRIFT = 0.06
 
@@ -49,9 +53,60 @@ export function useStreamingAudio(
     let lastSync = 0
     let generation = 0
     const managed = new Map<string, ManagedTrack>()
+    let mixer: { context: AudioContext; limiter: DynamicsCompressorNode } | null = null
 
     const canPlay = () =>
       !disposed && !video.paused && !video.seeking && document.visibilityState !== 'hidden'
+
+    // Tracks above 100% play through Web Audio gain, then a fast limiter so the
+    // preview matches the export's alimiter instead of clipping harshly.
+    const getMixer = () => {
+      if (mixer || disposed) return mixer
+      const Context = (globalThis as { AudioContext?: typeof AudioContext }).AudioContext
+      if (!Context) return null
+      try {
+        const context = new Context()
+        const limiter = context.createDynamicsCompressor()
+        limiter.threshold.value = -1
+        limiter.knee.value = 0
+        limiter.ratio.value = 20
+        limiter.attack.value = 0.003
+        limiter.release.value = 0.05
+        limiter.connect(context.destination)
+        mixer = { context, limiter }
+      } catch {
+        mixer = null
+      }
+      return mixer
+    }
+
+    const resumeMixer = () => {
+      if (mixer?.context.state === 'suspended') void mixer.context.resume().catch(() => {})
+    }
+
+    const applyGain = (entry: ManagedTrack) => {
+      if (!entry.boost && entry.gain > 1) {
+        const current = getMixer()
+        if (current) {
+          try {
+            const source = current.context.createMediaElementSource(entry.audio)
+            const node = current.context.createGain()
+            source.connect(node)
+            node.connect(current.limiter)
+            entry.boost = { source, node }
+          } catch {
+            entry.boost = undefined
+          }
+        }
+      }
+      if (entry.boost) {
+        entry.audio.volume = 1
+        entry.boost.node.gain.value = entry.gain
+        resumeMixer()
+      } else {
+        entry.audio.volume = Math.min(1, entry.gain)
+      }
+    }
 
     const startSingleTrack = (entry: ManagedTrack, currentGeneration: number) => {
       if (entry.gain <= 0) {
@@ -67,6 +122,7 @@ export function useStreamingAudio(
         entry.audio.currentTime = time
       }
       entry.audio.playbackRate = video.playbackRate
+      if (entry.boost) resumeMixer()
       void entry.audio
         .play()
         .then(() => {
@@ -94,6 +150,11 @@ export function useStreamingAudio(
       entry.audio.removeEventListener('error', entry.error)
       entry.audio.removeAttribute('src')
       entry.audio.load()
+      if (entry.boost) {
+        entry.boost.source.disconnect()
+        entry.boost.node.disconnect()
+        entry.boost = undefined
+      }
     }
 
     const stop = () => {
@@ -152,7 +213,7 @@ export function useStreamingAudio(
         if (existing && existing.url === spec.url) {
           const wasMuted = existing.gain <= 0
           existing.gain = clampedGain
-          existing.audio.volume = clampedGain
+          applyGain(existing)
           if (clampedGain <= 0) {
             if (!existing.audio.paused) existing.audio.pause()
           } else if (wasMuted && playing && canPlay()) {
@@ -169,7 +230,6 @@ export function useStreamingAudio(
         const audio = new Audio()
         audio.crossOrigin = 'anonymous'
         audio.preload = clampedGain > 0 ? 'auto' : 'metadata'
-        audio.volume = clampedGain
         const error = () => {
           if (!disposed) latest.current.onError()
         }
@@ -185,6 +245,7 @@ export function useStreamingAudio(
           gain: clampedGain,
         }
         managed.set(key, entry)
+        applyGain(entry)
 
         if (clampedGain > 0 && playing && canPlay()) {
           startSingleTrack(entry, generation)
@@ -206,6 +267,11 @@ export function useStreamingAudio(
       stop()
       managed.forEach(disposeEntry)
       managed.clear()
+      if (mixer) {
+        mixer.limiter.disconnect()
+        void mixer.context.close().catch(() => {})
+        mixer = null
+      }
     }
 
     const player: Playback = {

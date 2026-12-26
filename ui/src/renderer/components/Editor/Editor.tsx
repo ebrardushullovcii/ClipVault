@@ -32,6 +32,7 @@ import {
 import { GameTagEditor } from '../GameTagEditor'
 import { formatTime, PlaybackClock, Playhead, usePlaybackPosition } from './PlaybackPosition'
 import { clipVideoUrl, followVideoFrames, releaseVideo, silenceVideo } from '../../utils/media'
+import { formatGainPercent, gainToSlider, sliderToGain } from '../../utils/volumeScale'
 import type { VideoMetadata } from '../../hooks/useVideoMetadata'
 import { useStreamingAudio } from '../../hooks/useStreamingAudio'
 import type { StreamingAudioTrack } from '../../hooks/useStreamingAudio'
@@ -2020,17 +2021,22 @@ export const Editor: FC<EditorProps> = ({
                             type="range"
                             min="0"
                             max="1"
-                            step="0.05"
-                            value={track.muted ? 0 : track.volume}
+                            step="0.0025"
+                            value={gainToSlider(track.muted ? 0 : track.volume)}
                             onChange={e =>
-                              handleTrackVolumeChange(track.index, parseFloat(e.target.value))
+                              handleTrackVolumeChange(
+                                track.index,
+                                sliderToGain(parseFloat(e.target.value))
+                              )
                             }
                             disabled={!effectiveEnabled}
                             aria-label={`${track.label} volume`}
+                            aria-valuetext={formatGainPercent(track.muted ? 0 : track.volume)}
+                            title="Middle is 100%, the end boosts to 500%"
                             className="flex-1 accent-accent-primary disabled:opacity-50"
                           />
-                          <span className="w-8 shrink-0 text-right text-[11px] tabular-nums text-text-muted">
-                            {Math.round((track.muted ? 0 : track.volume) * 100)}%
+                          <span className="w-9 shrink-0 text-right text-[11px] tabular-nums text-text-muted">
+                            {formatGainPercent(track.muted ? 0 : track.volume)}
                           </span>
                         </div>
                       )}
@@ -2103,17 +2109,24 @@ export const Editor: FC<EditorProps> = ({
                             type="range"
                             min="0"
                             max="1"
-                            step="0.05"
-                            value={systemBackupTrack.muted ? 0 : systemBackupTrack.volume}
-                            onChange={e => handleTrackVolumeChange(1, parseFloat(e.target.value))}
+                            step="0.0025"
+                            value={gainToSlider(
+                              systemBackupTrack.muted ? 0 : systemBackupTrack.volume
+                            )}
+                            onChange={e =>
+                              handleTrackVolumeChange(1, sliderToGain(parseFloat(e.target.value)))
+                            }
                             aria-label="System Audio (Backup) volume"
+                            aria-valuetext={formatGainPercent(
+                              systemBackupTrack.muted ? 0 : systemBackupTrack.volume
+                            )}
+                            title="Middle is 100%, the end boosts to 500%"
                             className="flex-1 accent-accent-primary"
                           />
-                          <span className="w-8 shrink-0 text-right text-[11px] tabular-nums text-text-muted">
-                            {Math.round(
-                              (systemBackupTrack.muted ? 0 : systemBackupTrack.volume) * 100
+                          <span className="w-9 shrink-0 text-right text-[11px] tabular-nums text-text-muted">
+                            {formatGainPercent(
+                              systemBackupTrack.muted ? 0 : systemBackupTrack.volume
                             )}
-                            %
                           </span>
                         </>
                       )}
